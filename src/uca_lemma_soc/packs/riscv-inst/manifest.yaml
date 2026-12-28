@@ -1,0 +1,19 @@
+pack_id: riscv-inst
+version: "0.1.0"
+tier: 1
+kind: protocol
+title: RISC-V 取指 / 译码 / 分支 / 向量 vill / x0 约束引理
+description: Opt-in architectural constraint lemmas distilled from public RISC-V Unprivileged, C, and V specifications (original wording, no verbatim copy).
+license: Apache-2.0
+tags:
+  - riscv
+  - frontend
+  - ifu
+  - decode
+  - branch
+  - rvv
+lemmas_file: lemmas.yaml
+auto_match_hints:
+  - (?:^|[^A-Za-z])(?:ifu|ibuffer|decode|decodestage|branchunit|jumpunit)(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])(?:vill|vtype|rvc|jalr)(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])(?:ftq|ubtb|mbtb|ittage|ras)(?:[^A-Za-z]|$)

@@ -1,0 +1,119 @@
+# RISC-V PMP / PMA & Effective-Privilege Constraint Lemmas (riscv-pmp@0.1.0)
+# Distilled from public RISC-V Privileged PMP/PMA specifications (original wording, no verbatim copy).
+
+lemmas:
+  - id: L-RVPMP-RULE-01
+    pack: riscv-pmp
+    version: "0.1.0"
+    title: PMP CSR 实装一致、TOR 锁定边界、粒度写语义与 PMA 能力门控
+    applies_when:
+      - 模块实现物理内存保护（PMP）配置/地址寄存器、地址区间匹配器或 PMA 能力检查（含锁定位、粒度 G 与原子能力）
+    statement: |
+      对外可见的 PMP 配置/地址 CSR 数量必须与实际参与检查的比较器槽位严格一致；`pmpaddr` 在 `CSRRS`/`CSRRC`
+      与读回时须遵守粒度位隐藏与对齐语义；锁定且采用上界区间（TOR）模式的条目必须同时锁定自身上界 `i` 与前驱下界 `i-1`；
+      锁定条目对最高特权态（含 M 态禁执行）必须强制生效；PMA 未宣称原子能力时相应原子/保留访存必须报访问错。
+    formal_hint: |
+      (pmp_tor_locked(i)) |-> (locked(pmpaddr[i]) && locked(pmpaddr[i-1]));
+      (m_mode_exec && pmp_locked_no_x) |-> access_fault
+    exceptions_and_waivers:
+      - 按配置明确未实现的尾槽位（须验证读回只读零且对外数量宣称一致）
+    trigger_recipe: |
+      1. 枚举全部暴露槽位（含末槽）逐一执行边界读写执行检查；
+      2. 对 `L=1` 的 TOR 条目分别尝试修改 `addr[i]` 与 `addr[i-1]`，并在 M 态发起被禁取指/读写；
+      3. 在 `G>0` 下执行部分置位 `CSRRS`/`CSRRC` 回读掩码位；向非原子 PMA 区间发 `LR`/原子指令。
+    observation_points: |
+      CSR 写后读回值、各槽边界权限检查结果、访问错 cause 与是否静默执行成功。
+    classic_pitfall: |
+      TOR 锁定只锁 `i` 漏锁 `i-1`（方向写反）；CSR 暴露数多于比较器数；M 态旁路误绕过锁定禁执行检查。
+    violation_severity_hint: critical
+    best_layer: ut
+    source_ref: RISC-V Privileged Spec PMP/PMA 规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；PMP/PMA 场景 {scenario} 出现槽位失配/锁边界错或越权放行（{actual}）。
+      请确认对齐实装数、TOR 双边界锁定与 M 态/PMA 强制检查，或书面豁免 {id}。
+
+  - id: L-RVPMP-EFFPRIV-01
+    pack: riscv-pmp
+    version: "0.1.0"
+    title: 临时特权切换与多类/多元素访存须按真实有效特权与类型检查
+    applies_when:
+      - 模块处理按寄存器字段临时切换有效特权级的访存（如 `MPRV`、`HLV`/`HSV`/`HLVX`）或多元素/写预取/二级权限表（MPT）访存
+    statement: |
+      任何最终物理地址的 PMP/PMA 检查必须严格采用指令语义定义的真实有效特权级（而非无条件使用当前特权级）
+      及与真实动作一致的访问类型（读/写/执行）；多元素/跨步/多行访存必须逐活跃元素独立校验，任一受拒须报访问错
+      并阻断越权副作用；发出写意图翻译的预取必须用写故障/写 PMP 判据门控；开启虚存时二级权限表（MPT）校验不得被旁路。
+    formal_hint: |
+      (pmp_check(req)) |-> (uses_eff_priv(req) && uses_actual_access_type(req))
+    exceptions_and_waivers:
+      - 无 H 扩展、无多元素扩展或未实现 MPT 的极简配置（逐项标注不适用子项）
+    trigger_recipe: |
+      1. 在 M 态配置受限低特权 PMP 区后执行 `HLV`/`HSV`/`HLVX` 或 `MPRV=1` 访存；
+      2. 对多元素/跨步访存令仅非首元素落入 PMP 拒绝区；
+      3. 在 `PTE.U=0` 或只读禁写 PMP 区执行写预取提示并监测总线写意图请求；启用虚存与 MPT 校验 W/X 拦截。
+    observation_points: |
+      PMP/PMA/MPT 检查所用有效特权与访问类型、访问错标志及总线对外发射记录。
+    classic_pitfall: |
+      最终 PMP 复用了当前 M 态权限使 `HLV.W` 越权；上游发写查询、下游却用读 PMP 决定取消；多行访存只查首地址。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V 有效特权与多元素权限检查约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；指令/访存 {op} 发生有效特权或访问类型检查绕过（{actual}）。
+      请确认统一传递真实有效特权、访问类型并逐元素检查，或书面豁免 {id}。
+
+  - id: L-RVPMP-SMEPMP-MML-01
+    pack: riscv-pmp
+    version: "0.1.0"
+    title: Smepmp mseccfg.MML/MMWP/RLB 16 组合真值表与不可逆锁合规
+    applies_when:
+      - 实现 `Smepmp` 安全扩展（`mseccfg.MML`、`mseccfg.MMWP`、`mseccfg.RLB`）
+    statement: |
+      当 `mseccfg.MML=1` 时必须严格执行官方 16 组合真值表（区分 S/U 专属、M 专属与共享只读/执行/读写区域；
+      例如 `L=1,R=1,W=0,X=0` 为锁定 M 只读、`L=1,R=1,W=0,X=1` 为锁定 M 读执行、`L=1,R=1,W=1,X=0` 为锁定 M 读写、
+      `L=1,R=1,W=1,X=1` 为锁定共享 M/S/U 均只读，且 `L=0,R=0,W=1,X=0/1` 为共享区）；
+      `MML=1` 一经置位至复位前不可清零；`MMWP=1` 时 M 态未命中任何规则必须默认拒绝；`RLB=0` 时锁定条目不可修改。
+    formal_hint: |
+      (mseccfg_mml && mseccfg_mmwp && !pmp_matched) |-> m_mode_access_fault;
+      (mseccfg_mml) |=> mseccfg_mml
+    exceptions_and_waivers:
+      - 未实现 `Smepmp` 的基础 PMP 配置（标 NOT_APPLICABLE）
+    trigger_recipe: |
+      在 `MML=1` 下穷举全部 16 组 `(L,R,W,X)` × M/S/U × 读/写/执行矩阵，
+      叠加 `MMWP=1` 未命中默认拒绝、`MML=1` 清零尝试以及 `RLB=0/1` 改写锁定条目对照测试。
+    observation_points: |
+      `mseccfg` 回读、各模式读写执行访问错标志及改写锁定条目后的规则值。
+    classic_pitfall: |
+      沿用基础 PMP 规则解释 `MML=1` 下 `R=0,W=1` 或 `L=1,R=1,W=1,X=1` 组合导致提权或误拒。
+    violation_severity_hint: critical
+    best_layer: ut
+    source_ref: RISC-V Privileged Spec Smepmp 扩展真值表
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；Smepmp 组合 (L={l},R={r},W={w},X={x}, priv={priv}) 权限错误（{actual}）。
+      请确认对齐 Smepmp 16 组合真值表与锁位语义，或书面豁免 {id}。
+
+  - id: L-RVPMP-TOR-NAPOT-G-01
+    pack: riscv-pmp
+    version: "0.1.0"
+    title: TOR 禁用前驱下界仍生效、NAPOT 粒度约束与低号首命中胜出
+    applies_when:
+      - 模块实现 PMP `TOR`/`NAPOT`/`NA4`/`OFF` 区间匹配与非零粒度 `G`
+    statement: |
+      当条目 `i` 采用 `TOR` 模式时，即使前驱条目 `i-1` 设为 `OFF`，`pmpaddr[i-1]` 仍须作为 `TOR[i]` 的下界参与比较
+      （条目 0 下界恒为 0）；`NAPOT` 配置区域不得小于实现粒度 `2^(G+2)`；多条 PMP 重叠匹配时必须严格以编号最低者胜出。
+    formal_hint: |
+      (pmp_match_vec != 0) |-> (winner_idx == lowest_set_bit(pmp_match_vec))
+    exceptions_and_waivers:
+      - 仅支持固定粒度 `G=0` 的实现（仍须校验 `OFF` 前驱下界与首命中优先级）
+    trigger_recipe: |
+      1. 将 `i-1` 设为 `OFF` 且写入非零地址，将 `i` 设为 `TOR`，测试下界 ±1 字节访问；
+      2. 在 `G>0` 下配置小于 `2^(G+2)` 的 `NAPOT` 模式校验屏蔽行为；布置重叠双条目验证低编号覆盖高编号。
+    observation_points: |
+      边界 ±1 字节命中结果、粒度回读掩码以及重叠区间最终生效权限。
+    classic_pitfall: |
+      条目 `i-1` 设为 `OFF` 时误把 `TOR[i]` 下界归零，或按最高编号而非最低编号优先裁决重叠。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V Privileged Spec PMP 匹配与粒度规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；PMP 匹配场景 {scenario} 下界/粒度或优先级错误（{actual}）。
+      请确认修复 TOR 下界取源与低号首命中逻辑，或书面豁免 {id}。

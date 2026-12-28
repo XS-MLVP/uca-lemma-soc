@@ -1,0 +1,87 @@
+# RAS / RERI Error-Record Arbitration & Routing Watchlist Lemma Pack (ras@0.1.0)
+# Minimal opt-in watchlist pack; can be expanded alongside official RISC-V RERI specifications.
+
+lemmas:
+  - id: L-RAS-PRIO-ROUTE-01
+    pack: ras
+    version: "0.1.0"
+    title: RAS/RERI 错误记录仲裁优先级与上报路由目标须准确一致
+    applies_when:
+      - 模块汇总多源硬件/校验错误并按优先级写入 RAS/RERI 错误记录槽或路由至错误处理目标
+    statement: |
+      多个错误源并发到达时，错误记录写入必须严格遵循声明的严重度与来源优先级仲裁（高严重度不可恢复错
+      不得被低严重度可纠正错覆盖丢失）；错误记录的源编码、地址/载荷与中断/上报路由目标须一致且全部已声明记录槽可达。
+    formal_hint: |
+      (concurrent_err_hi && concurrent_err_lo) |-> (!overwritten_by_lo(hi) && route_matches_src)
+    exceptions_and_waivers:
+      - 明确为非关键统计计数器且允许覆盖/丢弃的日志通道（须附独立规格说明）
+    trigger_recipe: |
+      逐一单独注入各源错误核对记录槽编号、编码与路由目标；再并发注入不同严重度（不可纠正 vs 可纠正）
+      及同级多源错误，校验高严重度保留、状态粘滞与溢出指示。
+    observation_points: |
+      各错误记录 bank 寄存器、严重度优先级裁决、溢出/多错标志以及对外错误中断路由。
+    classic_pitfall: |
+      错误编码映射错位导致高严重度错误落入低优先槽或不可达；后到低严重度错误覆盖未清除的高严重度记录。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RAS / RERI 错误记录优先级与路由约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；错误源组合 {sources} 出现优先级覆盖/错路由（{actual}）。
+      请确认修复严重度仲裁与路由映射表，或书面豁免 {id}。
+
+  - id: L-RAS-OVERWRITE-RULES-01
+    pack: ras
+    version: "0.1.0"
+    title: RERI 错误记录覆写矩阵：UEC>UED>CE、粘滞位、mo 与 cec 溢出
+    applies_when:
+      - 模块实现符合 RISC-V RERI 模型的错误记录状态寄存器（`v`/`uec`/`ued`/`ce`/`mo`/`pri`/`cec`/`ceco`）
+    statement: |
+      已有效记录（`v=1`）遇新错时必须遵循 `UEC > UED > CE > 信息` 严重度覆写规则：高严重度覆写低严重度并清 `mo=0`；
+      同严重度置 `mo=1` 且仅当新优先级严格更高（`new.pri > old.pri`）才覆写元数据；
+      被覆写时旧严重度状态位须粘滞保留（OR 语义）；`cec` 无符号递增溢出须置 `ceco=1` 且不得被其他严重度误清。
+    formal_hint: |
+      (rec_valid && sev(new) > sev(old)) |=> (overwritten && mo == 0 && old_sev_bits_sticky);
+      (rec_valid && sev(new) == sev(old)) |=> (mo == 1)
+    exceptions_and_waivers:
+      - 未实现 `cec`/`ceco` 或固定单一严重度的极简错误槽（仍须遵守粘滞与优先级）
+    trigger_recipe: |
+      按全组合顺序注入：CE→CE（低/高 `pri`）、CE→UED、UED→UEC、UEC→CE、以及将 `cec` 打满至溢出边界后再注入 CE 与 UEC。
+    observation_points: |
+      `status` 各标志（`v`/`uec`/`ued`/`ce`/`mo`/`pri`/`cec`/`ceco`）及载荷覆写与否。
+    classic_pitfall: |
+      高严重度覆写时漏 OR 保留旧 `ce`/`ued` 粘滞位；或同严重度低优先级误覆写了高优先级载荷。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V RERI 2.5 错误记录覆写规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；错误序列 {seq} 违反严重度覆写/粘滞/溢出规则（{actual}）。
+      请确认对齐 RERI 覆写状态机，或书面豁免 {id}。
+
+  - id: L-RAS-CTRL-SIGNAL-RDIP-01
+    pack: ras
+    version: "0.1.0"
+    title: RERI else 开关、rdip 竞态位及 ces/ueds/uecs 与 ceco 上报联动
+    applies_when:
+      - 模块实现 RERI `control` 寄存器（`else`/`ces`/`ueds`/`uecs`/`cece`）与 `rdip` 读取指示位
+    statement: |
+      `else=0` 时不得记录或上报新错误，但既有已记录错误的上报信号不得被误清零；
+      新有效记录创建时置 `rdip=1`，后续记录被覆写/合并时清 `rdip=0`（供软件识别读写竞态）；
+      `ces`/`ueds`/`uecs` 按配置精确驱动低/高优先 RAS 信号或 NMI，且 `ceco` 由 `0→1` 翻转时须触发 `ces` 上报。
+    formal_hint: |
+      (!ctrl_else && new_err) |=> (no_new_log && prior_signal_unchanged);
+      ($rose(ceco)) |-> triggers_configured_ces
+    exceptions_and_waivers:
+      - 未实现 RERI `control`/`rdip` 交互的简化错误上报器
+    trigger_recipe: |
+      1. 置 `else=1` 记录旧错后改 `else=0` 再注新错，验证新错未记录且旧信号保留；
+      2. 检查首错置 `rdip=1`、次错置 `rdip=0`；构造 `ceco` `0→1` 翻转核对低优先中断/信号触发。
+    observation_points: |
+      `control` 各位、`rdip` 翻转、高/低优先 RAS 信号或 NMI 电平及 `ceco` 边沿。
+    classic_pitfall: |
+      `else=0` 直接全局屏蔽出口信号把先前未处理高危错吞没；或 `ceco` 溢出未联动触发 `ces`。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V RERI 控制使能与上报联动约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；控制/上报场景 {scenario} 出现信号误清/rdip 错或漏报（{actual}）。
+      请确认分离新错门控与既有信号保持并联动 ceco，或书面豁免 {id}。

@@ -1,0 +1,303 @@
+# RISC-V Zicbom / Zicboz / FENCE.I Constraint Lemmas (riscv-cbo@0.1.0)
+# Distilled from public RISC-V CMO & Unprivileged specifications (original wording, no verbatim copy).
+
+lemmas:
+  - id: L-RVCBO-ADV-EN-01
+    pack: riscv-cbo
+    version: "0.1.0"
+    title: 对外宣称的 CBO 扩展须与 trap/envcfg 行为一致
+    applies_when:
+      - 系统/核宣称支持 `Zicbom`/`Zicboz`/`Zicbop` 或实现 `menvcfg`/`henvcfg`/`senvcfg` 的 CBCFE/CBIE/CBZE 控制位
+    statement: |
+      凡配置宣称启用的 CBO 扩展在合法权限与 envcfg 允许时必须正常执行而不得无故触发非法指令；
+      相反，当上层 `menvcfg`/`henvcfg` 关闭对应控制位时，下层 `senvcfg` 对应位须受控只读为零且低特权执行须按规范 trap（区分 illegal vs virtual instruction）。
+    formal_hint: |
+      (!menvcfg_cbie) |-> (senvcfg_cbie == 0 && low_priv_cbom_traps)
+    exceptions_and_waivers:
+      - 配置明确禁用对应 CBO 扩展且同步从 ISA 描述移除
+    trigger_recipe: |
+      遍历 M/S/HS/VS/U/VU 特权级与 `menvcfg`/`henvcfg`/`senvcfg` 开关组合，逐条执行 `cbo.inval`/`clean`/`flush`/`zero` 验证放行与 trap 原因。
+    observation_points: |
+      `senvcfg` 读回值、trap/cause（illegal vs virtual）以及允许执行时的完成响应。
+    classic_pitfall: |
+      ISA 字符串/配置宣称支持 `Zicbo*` 但在特定总线配置下仍 trap；或 `menvcfg` 关闭后 `senvcfg` 仍可写回 1。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V Zicbom/Zicboz 与 envcfg 规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；配置 {cfg}（特权 {priv}）下执行 {op} 出现错误放行/异常（{actual}）。
+      请确认对齐扩展宣称、envcfg 联动与 trap 判据，或书面豁免 {id}。
+
+  - id: L-RVCBO-PERM-ADDR-01
+    pack: riscv-cbo
+    version: "0.1.0"
+    title: cbo.* 须保留完整指针位宽并严格执行 PMP/PTE 权限检查
+    applies_when:
+      - 访存单元、TLB 或存储队列接收 `cbo.inval`/`clean`/`flush`/`zero` 地址并做翻译/权限校验
+    statement: |
+      `cbo.*` 传入访存管道的虚拟地址不得清零低位或绕过指针掩码导致 `xtval` 失真；
+      `cbo.zero` 须等价写操作校验写权限（PTE W / PMP W），`cbo.clean`/`flush`/`inval` 须校验对应读/写权限（含无权限时禁止修改缓存状态）。
+    formal_hint: |
+      (cbo_zero && !write_perm) |-> (store_fault && !line_zeroed);
+      (cbo_fault) |-> (xtval == full_uncorrupted_va)
+    exceptions_and_waivers:
+      - 明确按规范对 `cbo.inval` 无写权限仅做 clean 的实现（须验证实际语义符合 `CBIE` 配置）
+    trigger_recipe: |
+      1. 使用带低 4 位非零的指针地址（如 `addr | 0xD`）执行 `cbo.*` 并触发权限异常，检查上报 `xtval` 是否完整保留原地址；
+      2. 对只读页/PMP 禁写页执行 `cbo.zero` 与 `cbo.inval/clean/flush`，验证异常与缓存未被非法篡改。
+    observation_points: |
+      异常 cause、`xtval` 低位与高位（含指针掩码语义），以及目标缓存块是否仍保持原数据。
+    classic_pitfall: |
+      流水级提前把 `cbo.*` 的 `vaddr[3:0]` 清零或绕过 fullva，导致触发异常时 `mtval`/`stval` 低位被破坏。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V Zicbom/Zicboz 地址与权限规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；指令 {op} 地址 {va} 出现权限绕过或 xtval 失真（{actual}）。
+      请确认保留完整地址并补齐权限检查，或书面豁免 {id}。
+
+  - id: L-RVCBO-MISALIGN-NC-01
+    pack: riscv-cbo
+    version: "0.1.0"
+    title: cbo.zero/cbom 在非对齐指针与 Non-Cacheable/IO 区域不得挂死
+    applies_when:
+      - 模块在存储队列、DCache 或桥接器上处理 `cbo.zero` 或 `cbom`
+    statement: |
+      `cbo.*` 传入块内非对齐地址时必须正确按缓存块边界操作而不误触发死锁或卡死排空；
+      落入 PMA/PBMT 标为 Non-Cacheable / IO / 无效映射区域时，须按规范 cleanly 完成（noop/清零/报访问错），绝不得造成队列或总线永久挂死。
+    formal_hint: |
+      (cbo_fire && (unaligned_in_block || is_nc_or_io)) |-> eventually(cbo_retired_or_trapped)
+    exceptions_and_waivers:
+      - 无 NC/IO 测试接口的纯内部块（仍须检查块内非对齐行为）
+    trigger_recipe: |
+      1. 使用块内非对齐地址执行 `cbo.zero` 后紧跟普通 store 与 AMO，验证队列排空不挂死；
+      2. 对 NC/IO/未映射地址执行 `cbo.zero`/`clean`/`flush`/`inval`，验证在有界拍内退休或准确上报异常。
+    observation_points: |
+      队列排空状态、下游请求完成响应、以及紧随其后的 AMO/load 是否正常推进。
+    classic_pitfall: |
+      存储队列未对 `cbo.zero` 屏蔽非对齐拆分标志导致永远无法清空；或 NC `cbo.zero` 漏发写响应导致核心 hang。
+    violation_severity_hint: critical
+    best_layer: ut
+    source_ref: RISC-V CMO 边界与 PMA 规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；场景 {scenario}（非对齐/NC/IO）导致挂死或错误拆分（{actual}）。
+      请确认修复边界处置与完成应答，或书面豁免 {id}。
+
+  - id: L-RVCBO-ZERO-FWD-01
+    pack: riscv-cbo
+    version: "0.1.0"
+    title: cbo.zero 完成前不得虚假退休且须向同块后续 load 正确前递全零
+    applies_when:
+      - 存储队列、写缓冲或缓存数据通路支持 `cbo.zero`
+    statement: |
+      `cbo.zero` 仅在实际发出并承诺全块零写后才可标记完成退出队列（绝不得借用其他普通 store 出口信号误完成）；
+      当后续 load 访问与在途 `cbo.zero` 重叠的任意字节时，必须准确前递全零或等待落盘后读得全零。
+    formal_hint: |
+      (cbo_zero_in_sq && load_overlaps_block) |-> (load_result == 0 || load_waits_commit);
+      (cbo_zero_retired) |-> zero_write_committed
+    exceptions_and_waivers:
+      - 明确采用立即排空停顿策略（仍须验证排空后整块全 0 且无漏写）
+    trigger_recipe: |
+      1. 在目标缓存块预填非零哨兵数据，执行 `cbo.zero` 并反压下游写队列；
+      2. 紧跟发起同块不同偏移与不同宽度的 load（验证前递全零）；
+      3. 在普通 store 出口活跃同拍并发发射 `cbo.zero`，核对 `cbo.zero` 确实执行了整块零写后再释放。
+    observation_points: |
+      零写发射次数/数据/掩码、队列退休拍点、以及重叠与非重叠 load 读回值。
+    classic_pitfall: |
+      `cbo.zero` 等待空闲时错误复用普通 store 的 `fire` 推进状态机，导致未发零写就提前完成；或前递逻辑漏匹配块粒度 `cbo.zero`。
+    violation_severity_hint: critical
+    best_layer: ut
+    source_ref: RISC-V Zicboz 语义与存储序
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；`cbo.zero` 场景 {scenario} 读得非零 {actual} 或未零写即完成。
+      请确认修复零写完成门控与块级前递，或书面豁免 {id}。
+
+  - id: L-RVCBO-REDIRECT-X-01
+    pack: riscv-cbo
+    version: "0.1.0"
+    title: 重定向/取消后的 cbo 状态不得阻塞后续指令或泄漏 X 态
+    applies_when:
+      - 存储队列或流水线中存在 `cbo.*` 专用状态机/等待标志（如 waitFlush）与 redirect/flush
+    statement: |
+      前一条 `cbo.*` 因异常或重定向被取消后，其遗留控制标志必须彻底复位清除，不得阻塞紧跟其后的新 `cbo.zero`/`cbom`；
+      队列为空或无有效 `cbo.*` 时，相关标志寄存器必须具有确定初值，不得把 X 态传播到写回或退休通道。
+    formal_hint: |
+      (cbo_redirected) |=> (!stale_cbo_wait_blocking_next && !$isunknown(wb_cbo_flags))
+    exceptions_and_waivers:
+      - 明确仅在有效且已初始化表项上消费标志（须通过复位直跑与空队列写回校验无 X 传播）
+    trigger_recipe: |
+      1. 让 `cbom` 触发异常并紧跟重定向，下一拍立刻发射一条合法 `cbo.zero`，确认能正常入队并落盘；
+      2. 在复位后队列为空态观察所有与 `cbo` 相关的输出/写回字段无 X 态泄漏。
+    observation_points: |
+      重定向后首条 `cbo.zero` 的入队/写入/完成结果，以及空队列写回控制信号的值确定性。
+    classic_pitfall: |
+      异常取消清了有效位却漏清 `cboWaitFlush` 状态位，卡死下一条 `cbo.zero`；或空队列时未复位标志把 X 态送入 ROB。
+    violation_severity_hint: high
+    best_layer: formal
+    source_ref: RISC-V CMO 流水线取消与复位卫生
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；重定向/空队列场景 {scenario} 后出现阻塞或 X 态（{actual}）。
+      请确认补齐 CBO 状态复位与取消清理，或书面豁免 {id}。
+
+  - id: L-RVCBO-FENCEI-01
+    pack: riscv-cbo
+    version: "0.1.0"
+    title: FENCE.I 须使此前可见写入对后续取指生效
+    applies_when:
+      - 模块为 ICache、前端取指或存储/L2 链路参与 `FENCE.I` 同步
+    statement: |
+      在执行完 `store -> FENCE.I` 序列后，后续从同一地址发起的取指必须观测到新写入的指令编码，
+      不得继续命中旧 ICache 行或沿用在途旧预取指令。
+    formal_hint: |
+      (store_committed(pc, new_ins) && fencei_done) |-> (fetch(pc) == new_ins)
+    exceptions_and_waivers:
+      - 纯数据侧且明确不参与取指路径的模块（标 NOT_APPLICABLE）
+    trigger_recipe: |
+      先取指使目标地址驻留 ICache（同时制造在途预取），写入新指令并执行 `FENCE.I`，
+      立即重新取指目标地址与跨行相邻地址，确认返回新指令而非陈旧指令。
+    observation_points: |
+      `FENCE.I` 期间的失效/排空握手以及 `FENCE.I` 之后首次取指返回的指令字。
+    classic_pitfall: |
+      `FENCE.I` 仅失效主 ICache 阵列却未清空在途预取队列或写缓冲，导致随后取出旧指令。
+    violation_severity_hint: high
+    best_layer: it
+    source_ref: RISC-V Unprivileged Spec Zifencei
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；`FENCE.I` 后取指 {pc} 仍返回旧指令 {actual}（期望 {expected}）。
+      请确认同步失效缓存阵列与在途预取/写缓冲，或书面豁免 {id}。
+
+  - id: L-RVCBO-FENCE-ORDER-01
+    pack: riscv-cbo
+    version: "0.1.0"
+    title: FENCE pred/succ 排序须阻断越序并排空指定通道集合
+    applies_when:
+      - 模块参与执行或排空 `FENCE`（含 `I/O/R/W`、`TSO` 变体）或写缓冲排空同步
+    statement: |
+      `FENCE` 在其 `pred` 集合内的所有前序访问（含 IO 写与内存写）达到指定可见点前，
+      不得放行 `succ` 集合内的后续访存；且非必要的无关缓存维护不得无故破坏预期吞吐或产生虚假排空死锁。
+    formal_hint: |
+      (fence_active && pred_pending) |-> (!succ_visible_issued)
+    exceptions_and_waivers:
+      - 单序非缓冲极简核且自然满足全序（须在静态/动态核对无缓冲越序）
+    trigger_recipe: |
+      覆盖 `rw,rw`、`w,r`、`o,w`、`i,r` 及 `FENCE.TSO` 组合：在前序写/IO 响应未返前发射后序访存，
+      确认严格等待前序达到可见点后再放行。
+    observation_points: |
+      前序写/IO 完成确认拍点与后序读写向外发射拍点的严格先后关系。
+    classic_pitfall: |
+      `FENCE` 仅等待队列发射出核而未等待总线/写缓冲完成，造成 IO 与普通内存重排。
+    violation_severity_hint: high
+    best_layer: it
+    source_ref: RISC-V Unprivileged Spec FENCE 排序规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；`FENCE`({pred},{succ}) 发生越序放行或未排空死锁（{actual}）。
+      请确认修复排空完成条件，或书面豁免 {id}。
+
+  - id: L-RVCBO-PREFETCH-01
+    pack: riscv-cbo
+    version: "0.1.0"
+    title: Zicbop 预取提示不得引发架构异常或违背 PMP/PMA 隔离
+    applies_when:
+      - 模块译码或执行 `PREFETCH.I`/`PREFETCH.R`/`PREFETCH.W`（`Zicbop`）提示指令
+    statement: |
+      软件预取提示属于微架构建议：遇到页错、访问错、PMP 禁读/禁写或 IO/NC 地址时，
+      绝不得上报可见架构异常、不得修改架构可见状态，也不得在禁域发射非法总线读。
+    formal_hint: |
+      (zicbop_inst) |-> (!raises_arch_fault && !violates_pmp_pma_on_bus)
+    exceptions_and_waivers:
+      - 未实现 `Zicbop`（合法编码按 NOP 完成，不得误报异常）
+    trigger_recipe: |
+      对未映射页、PMP 禁域、IO/NC 地址与非法对齐地址分别执行 `PREFETCH.I`/`R`/`W`，
+      核对零异常、零总线越权发射与后续正常指令不受阻塞。
+    observation_points: |
+      异常标志、下游总线发射请求（尤其 NC/IO/PMP 禁域）及指令退休结果。
+    classic_pitfall: |
+      把 `PREFETCH.W` 当成带写异常的普通 store 走权限路径，或把 `TlbCmd` 错填导致无故缺页异常或挂死。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V Zicbop 预取提示规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；预取提示 {op} 在 {addr_kind} 上引发异常或越权访存（{actual}）。
+      请确认抑制异常并门控总线发射，或书面豁免 {id}。
+
+  - id: L-RVCBO-FIRE-OWNER-01
+    pack: riscv-cbo
+    version: "0.1.0"
+    title: CBO 完成拍须严格绑定自身归属且保留全宽或掩码后虚拟地址
+    applies_when:
+      - 存储队列或流水线在多类访存并存下跟踪 `cbo.*` 发射完成与异常地址回写
+    statement: |
+      `cbo.*` 的完成/退休状态跃迁必须严格绑定该 `cbo` 请求自身对应的真实 `fire` 与归属槽位，
+      禁止误吃同拍普通 store/probe/维护响应信号提前结束；发生异常或权限检查时须保留完整或指针掩码后的有效 VA，
+      不得被后续年轻请求覆盖或截断。
+    formal_hint: |
+      (cbo_done_pulse) |-> (matched_owner_fire(cbo_entry) && xtval_preserves_masked_full_va)
+    exceptions_and_waivers:
+      - 无并发普通 store/cbo 共存通道的串行单事务实现
+    trigger_recipe: |
+      1. 在 `cbo.*` 在途等待响应期间穿插普通 store/cbo 连续发射并交错完成；
+      2. 对启用指针掩码与带低位非零的地址触发 CBO 权限故障，核对完成时序与上报地址。
+    observation_points: |
+      各槽位完成脉冲归属、下游实际执行的维护/零写请求以及异常 `xtval`。
+    classic_pitfall: |
+      完成判断仅看全局写回有效位而未比对槽位/指令类型归属，或复用共享地址寄存器导致 `xtval` 失真。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V CMO 归属与地址完整性约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；CBO 事务 {op} 发生误归属完成或地址失真（{actual}）。
+      请确认绑定真实 fire/owner 并保留完整/掩码后 VA，或书面豁免 {id}。
+
+  - id: L-RVCBO-CROSS-ATTR-01
+    pack: riscv-cbo
+    version: "0.1.0"
+    title: 跨不同 PMA/PBMT/PMP 属性边界的 CBO 不得在故障前部分改写缓存
+    applies_when:
+      - "`cbo.zero`/`cbo.clean`/`cbo.flush`/`cbo.inval` 作用的缓存块跨越不同页表属性或 PMP 区域边界"
+    statement: |
+      当 CBO 目标缓存块覆盖的字节范围横跨普通内存与 IO/非缓存属性或不同 PMP 权限区间时，
+      必须按规范统一判定权限并完成异常裁决；触发异常前严禁对缓存行或主存造成部分清零/失效等不可逆修改。
+    formal_hint: |
+      (cbo_block_fault) |-> (!partial_block_zeroed_or_invalidated)
+    exceptions_and_waivers:
+      - 平台保证缓存块尺寸不大于最小页/PMP 粒度且同块属性恒一致（须附平台地址约束）
+    trigger_recipe: |
+      构造缓存块跨越两种不同属性/权限区间（如前半可写普通内存、后半只读或 PMP 拒绝/IO），
+      依次执行 `cbo.zero`/`clean`/`flush`/`inval`，验证异常判定与整块数据完整性。
+    observation_points: |
+      异常 cause 与 `xtval`、目标缓存块全部字节回读及对外一致性请求发射情况。
+    classic_pitfall: |
+      仅检查基地址所在字节权限即放行整块操作，导致跨边界部分越权修改。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V Zicbom/Zicboz 跨属性边界约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；跨属性 CBO {op}（addr={addr}）发生部分修改或错放行（{actual}）。
+      请确认检查整块覆盖属性与权限，或书面豁免 {id}。
+
+  - id: L-RVCBO-TRIG-COH-01
+    pack: riscv-cbo
+    version: "0.1.0"
+    title: CBO 指令触发器交互与并发 DMA/多核一致性同步不挂死
+    applies_when:
+      - 支持硬件调试触发器匹配 `cbo.*` 或在多核/DMA 并发流量下执行 `cbo.clean`/`flush`/`inval`
+    statement: |
+      调试触发器（如地址匹配 `mcontrol6`）指向 `cbo.*` 虚拟地址时须按调试规范精确触发或干净拒绝，
+      不得锁定缓存状态机；并发 DMA/多核访问与 `cbo.clean`/`flush`/`inval` 重叠时须保持一致的写回/失效可见序。
+    formal_hint: |
+      (cbo_with_trig_or_dma) |-> (correct_trig_and_coherent_view && !cache_fsm_hang)
+    exceptions_and_waivers:
+      - 不含调试触发器且无并发 DMA/多核的孤立单元
+    trigger_recipe: |
+      1. 在 `cbo.zero`/`cbo.flush` 目标地址配置读写断点触发器并执行，验证异常/入调试与状态机回归空闲；
+      2. 在多核/DMA 并发读写同一缓存行期间发起 `cbo.flush`/`inval`，校验最终一致数据。
+    observation_points: |
+      调试断点触发、缓存状态机排空状态以及并发读写后的最终内存一致性视图。
+    classic_pitfall: |
+      触发器命中拦截 `cbo` 时未清缓存等待锁，导致随后所有内存请求卡死。
+    violation_severity_hint: high
+    best_layer: it
+    source_ref: RISC-V CBO 与触发器/一致性交互约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；CBO 叠加触发器/并发一致性（{scenario}）挂死或失一致性（{actual}）。
+      请确认修复拦截锁释放与并发排序，或书面豁免 {id}。

@@ -1,0 +1,41 @@
+pack_id: cache
+version: "0.1.0"
+tier: 1
+kind: domain
+title: Cache / Directory / 一致性缓冲领域约束引理
+description: Opt-in, architecture-agnostic domain constraint lemmas for set-associative caches, directories, MSHRs, refill/eviction buffers, replacement policies, and coherent SRAM arrays.
+license: Apache-2.0
+tags:
+  - cache
+  - icache
+  - dcache
+  - l2
+  - llc
+  - directory
+  - mshr
+  - coherence
+  - writeback
+lemmas_file: lemmas.yaml
+auto_match_hints:
+  - \bcache\b
+  - (?:^|[^A-Za-z])(?:i|d|l[123])?cache(?:[^A-Za-z]|$)
+  - directory
+  - mshr
+  - refill
+  - victim
+  - evict
+  - writeback
+  - (?:^|[^A-Za-z])wb(?:[^A-Za-z]|$)
+  - snoop
+  - (?:^|[^A-Za-z])probe(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])cmo(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])dirty(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])dir(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])ecc(?:[^A-Za-z]|$)
+  - repl(?:ace|Resp|Way|State|Policy)
+  - wayOH
+  - (?:^|[^A-Za-z])(?:free|occ)Way
+  - rrpv
+  - plru
+  - srrip
+  - drrip

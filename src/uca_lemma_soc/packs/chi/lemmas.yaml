@@ -1,0 +1,474 @@
+# CHI Coherence Interconnect Protocol Constraint Lemmas (chi@0.1.0)
+# Distilled from general coherent hub interface concepts (original wording, no verbatim copyrighted text).
+
+lemmas:
+  - id: L-CHI-COMPACK-01
+    pack: chi
+    version: "0.1.0"
+    title: CompAck 握手完成前不得提前违反一致性完成点序
+    applies_when:
+      - 模块实现需发或需收 `CompAck` 的 CHI 事务（如读/独占请求或有序完成确认）
+    statement: |
+      对于协议要求 `CompAck` 的事务，请求方须在满足数据/完成响应条件后正确发出 `CompAck`（且不重复发出）；
+      接收端在收到 `CompAck` 前须保持相应完成点序保护，不得提前释放事务槽或让冲突探测越序完成。
+    formal_hint: |
+      (requires_compack(tx) && resp_complete(tx)) |-> eventually(compack_fire(tx))
+    exceptions_and_waivers:
+      - 不使用 CompAck 的无缓存/写通道或配置已关闭 ExpCompAck 的事务
+    trigger_recipe: |
+      1. 发起要求 CompAck 的读/写/独占请求，暂缓 CompAck 并注入同址探测/新请求，验证序保护有效；
+      2. 放行 CompAck 后验证事务槽正常释放、无重复 CompAck。
+    observation_points: |
+      REQ、RSP/DAT（Comp/CompData/DBIDResp）、CompAck 及同址 SNP 的相对时序与槽位释放拍点。
+    classic_pitfall: |
+      收到 CompData 首拍即提前清除在途保护而未等待末拍与 CompAck；或错误响应路径漏发 CompAck 导致 HN 挂死。
+    violation_severity_hint: critical
+    best_layer: formal
+    source_ref: CHI 完成确认序原则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；事务 {tx} 出现 CompAck 缺失/重复或早于 CompAck 越序（{actual}）。
+      请确认修复 CompAck 状态机门控，或书面豁免 {id}。
+
+  - id: L-CHI-CREDIT-RETRY-01
+    pack: chi
+    version: "0.1.0"
+    title: RetryAck/PCrdGrant 信用守恒且重发请求保持原操作码与属性
+    applies_when:
+      - 模块支持 `RetryAck`/`PCrdGrant` 流控或链路层 `L-Credit` 收发管理
+    statement: |
+      收到 `RetryAck` 后重发请求必须严格保留原事务的操作码、地址、大小、属性与目标信息，
+      且仅在收到匹配 `PCrdType` 的 `PCrdGrant` 后方可消耗对应信用重发；信用归还（`LCrdReturn`）
+      不得超发、漏发或跨类型混淆。
+    formal_hint: |
+      (retry_reissue(tx)) |-> (tx.opcode == orig.opcode && tx.addr == orig.addr && pcrd_matched(tx))
+    exceptions_and_waivers:
+      - 明确禁止重试的直连环境或已证明无 credit 路径
+    trigger_recipe: |
+      1. 对写回、无数据、读与维护等多类事务分别返回 `RetryAck`，再打乱顺序返回 `PCrdGrant`（含不匹配 PCrdType）；
+      2. 验证不匹配 credit 不会提前触发重发，匹配后重发请求的 opcode/addr/attr 与原请求逐位一致；
+      3. 检查链路层 `LCrdReturn` 总量守恒且激活/停用握手干净。
+    observation_points: |
+      原请求与重发请求的 Opcode/Addr/Size/MemAttr/AllowRetry/PCrdType 对比及 credit 计数变化。
+    classic_pitfall: |
+      写回事务 Retry 后重发时把 `WriteBackFull` 等原操作码改写错误；或错将 `AllowRetry=0` 的重发再次标为可重试。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: CHI 重试与信用守恒原则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；Retry/PCrd 场景 {scenario} 下重发字段错变或信用失衡（{actual}）。
+      请确认修复重发载荷保存与信用匹配，或书面豁免 {id}。
+
+  - id: L-CHI-READRECEIPT-01
+    pack: chi
+    version: "0.1.0"
+    title: 有序读写在协议要求时须先观察到 ReadReceipt/确认再交付可见序
+    applies_when:
+      - 模块作为桥接器或从端处理标记为有序（Ordered）的 Device/IO/Non-Cacheable 读或写
+    statement: |
+      当协议/事务要求以 `ReadReceipt`（或相应完成确认）界定观察点时，桥接器不得在收到确认前提前向
+      上游宣告该有序事务已达到可观测完成态，也不得让后续有序写绕过尚未收到确认的前序操作。
+    formal_hint: |
+      (ordered_req(tx) && requires_receipt(tx) && !receipt_seen(tx)) |-> (!early_visible_complete(tx))
+    exceptions_and_waivers:
+      - 无序普通内存请求且独立协议文档明确不要求 ReadReceipt（须附证据）
+    trigger_recipe: |
+      1. 发起有序 Device/IO 读与紧随其后的有序写，暂缓 `ReadReceipt`；
+      2. 验证上游完成响应/写发射是否严格等到确认到达，放行后完成序正确。
+    observation_points: |
+      ReadReceipt、CompData/CompDBIDResp 与上游响应/后续有序写发射的拍点关系。
+    classic_pitfall: |
+      数据到达后立即向上游交付响应而忽略 `w_readreceipt` 等待标志，破坏 Device 内存强序语义。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: CHI 有序事务确认原则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；有序事务 {tx} 未等 ReadReceipt 即提前交付/越序（{actual}）。
+      请确认补齐确认等待门控，或书面豁免 {id}。
+
+  - id: L-CHI-RESPERR-MAP-01
+    pack: chi
+    version: "0.1.0"
+    title: RespErr 编码合法且并发返回时错误级别不得降级丢失
+    applies_when:
+      - 模块收发或桥接携带 `RespErr`（OK/EXOK/DERR/NDERR）的 CHI DAT/RSP 通道
+    statement: |
+      各消息类型须遵守合法 `RespErr` 取值约束（例如禁止在协议不允许携带 NDERR 的写数据消息上输出非法错误码）；
+      收到 `DERR`/`NDERR` 时须按协议正确驱动一致性最终态与错误上报，同拍多通道响应到达时高严重度错误不得被 OK 覆盖。
+    formal_hint: |
+      (rxdat_err_now || rxrsp_err_now) |=> err_preserved_with_legal_encoding
+    exceptions_and_waivers:
+      - 协议明确允许降级或合并的特定编码（须引用协议条款）
+    trigger_recipe: |
+      1. 分别注入 OK/EXOK/DERR/NDERR 到读响应、写数据与探测数据路径，校验消息合法性与最终一致性状态；
+      2. 同拍构造一通道 OK 与另一通道 NDERR/DERR 到达，验证错误未被覆盖丢失。
+    observation_points: |
+      TX/RX DAT 与 RSP 通道的 `RespErr`、最终 `Resp` 状态编码及上游错误报告。
+    classic_pitfall: |
+      `TXRSP` 多路选择误用 `TXDAT` strobe 吞掉写错误；或同拍 `RXDAT` 与 `RXRSP` 到达时 `OK` 覆盖了 `NDERR`。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: CHI 错误编码与传播原则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；消息 {msg} 的 RespErr 非法或丢失（实测 {actual}，输入 {inp}）。
+      请确认修复 RespErr 合法性与并发优先级，或书面豁免 {id}。
+
+  - id: L-CHI-SNP-RACE-01
+    pack: chi
+    version: "0.1.0"
+    title: Snoop 响应的 PassDirty/最终态须自洽且正确处理在途嵌套
+    applies_when:
+      - 模块响应 CHI Snoop 请求（含 `SnpOnce`/`SnpClean`/`SnpShared`/`SnpMakeInvalid` 等）并有在途写回/重填
+    statement: |
+      探测响应的 `PassDirty` 与最终缓存态 `Resp` 必须满足一致性协议合法组合（例如终态为 Invalid 时
+      除协议明确允许数据传递场景外不得非法置位矛盾标志）；当 Snoop 嵌套命中正在执行写回/清洁/重填的
+      在途事务时，元数据更新与数据转发（Fwd）结果必须一致，不得丢失脏数据或产生非法响应；
+      需覆盖完整探测操作码×缓存态矩阵，干净行禁止错发全量写回（WriteBackFull），收到不可恢复错（NDERR）
+      须落入协议合法终态且保证 CompData/CompAck 时序自洽。
+    formal_hint: |
+      (snp_resp_fire) |-> legal_chi_snp_resp_combo(resp, pass_dirty, data_valid)
+    exceptions_and_waivers:
+      - 模块不处理 Snooping（非 RN-F/非一致性节点）
+    trigger_recipe: |
+      1. 遍历缓存态（I/SC/UC/UD/SD）与主要 Snoop 类型（Once/Clean/Shared/Unique/MakeInvalid）的合法组合；
+      2. 在写回/写清洁/重填进行中注入同址 Snoop（含 Fwd 型），校验 Resp、PassDirty、转发数据与更新后元数据。
+    observation_points: |
+      SnpResp/SnpRespData/SnpRespFwded 的 Opcode、Resp、PassDirty、Data 以及后续本地/下游再查结果。
+    classic_pitfall: |
+      终态已降为 I 却保留 `PassDirty=1`；或嵌套写回时漏写元数据更新导致后续第二次 Snoop 返回过期脏态。
+    violation_severity_hint: critical
+    best_layer: formal
+    source_ref: CHI 探测响应一致性原则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；探测 {snp} 在状态/嵌套 {ctx} 下返回非法或错误响应（{actual}）。
+      请确认修复嵌套状态转移与 PassDirty/Resp 组合，或书面豁免 {id}。
+
+  - id: L-CHI-TXNID-ROUTE-01
+    pack: chi
+    version: "0.1.0"
+    title: TxnID/SrcID/HomeNID 路由标识保真且不得靠 opcode 误判路径
+    applies_when:
+      - 模块在 CHI 节点/互联/桥接器间转发事务并维护 `TxnID`、`SrcID`、`TgtID`、`HomeNID` 或 `ReturnNID`
+    statement: |
+      转发与响应路径必须严格保留协议指定的源/目标/事务标识（含高位路由或 MMIO 区分位），
+      不得截断 `TxnID`、不得用操作码臆测替代约定路由标识位，也不得将一致性请求错误路由至非一致性从端。
+    formal_hint: |
+      (resp_matches_req) |-> (resp.txnid == req.txnid && resp.tgtid == req.srcid)
+    exceptions_and_waivers:
+      - 明确重映射 ID 的桥接器（须验证双向映射无碰撞且满时阻塞）
+    trigger_recipe: |
+      1. 使用仅最高位不同的 `TxnID` 与多源 `SrcID` 并发注入请求，核对回包路由标识精确匹配；
+      2. 构造易与 opcode 混淆的 MMIO/一致性边界事务，确认不误判路由标识或保留错位 `SrcID`。
+    observation_points: |
+      发往互连各通道的 `TxnID`、`SrcID`、`TgtID`、`HomeNID`、`ReturnNID` 与 `ReturnTxnID`。
+    classic_pitfall: |
+      用 `opcode` 而非 `TxnID` 约定高位区分 MMIO/普通通道，导致写回数据包携带错误 `SrcID`。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: CHI 标识与路由保真原则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；事务 {tx} 标识路由失真（实测 {actual}，期望 {expected}）。
+      请确认修正标识映射与通道判据，或书面豁免 {id}。
+
+  - id: L-CHI-FAIR-STARVE-01
+    pack: chi
+    version: "0.1.0"
+    title: TXREQ/TXDAT/TXRSP 仲裁在持续竞争下不得永久饿死已接受事务
+    applies_when:
+      - 模块向 CHI TXREQ/TXDAT/TXRSP 通道仲裁多路请求源（含桥接、写回、重填与探测响应）
+    statement: |
+      在持续合法高优先级流量竞争下，已被内部接受的写数据、响应或桥接请求不得因纯固定优先级仲裁
+      而被永久饥饿导致超时或系统死锁；链路停用/上电握手（`TXSACTIVE`/`RXSACTIVE`）须反映真实在途态。
+    formal_hint: |
+      (tx_accepted_pending && continuous_other_traffic) |-> eventually(tx_flit_fire)
+    exceptions_and_waivers:
+      - 明确有界突发并经上游流量整型的专用低优先级口（须注明最大延迟界限）
+    trigger_recipe: |
+      持续打满更高优先级输入源，同时在另一已接受源放置合法写数据/请求，观察有界拍数内是否发射完成；
+      并在仍有在途事务时检查 `SACTIVE` 不得提前归零。
+    observation_points: |
+      各源最大等待拍数、发射计数增长以及 `TXSACTIVE`/`RXSACTIVE` 与在途队列非空关系。
+    classic_pitfall: |
+      TXDAT 或 MMIOBridge 采用纯固定低编号优先级，导致高编号/写事务在持续负载下永久饥饿。
+    violation_severity_hint: medium
+    best_layer: formal
+    source_ref: CHI 通道公平性与活跃度原则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；持续竞争下通道 {chan} 已接受事务等待 {cycles} 拍仍饿死。
+      请确认引入公平/老化仲裁，或书面豁免 {id}。
+
+  - id: L-CHI-DBID-DATA-01
+    pack: chi
+    version: "0.1.0"
+    title: 写数据须等 DBIDResp/CompDBIDResp 后发出且精准回填 DBID
+    applies_when:
+      - 模块作为 CHI RN 发起带数据的写/写回/写清洁事务（如 `WriteNoSnp*`/`WriteBack*`/`WriteClean*`）
+    statement: |
+      发起需要 `DBIDResp` 或 `CompDBIDResp` 的写事务后，在收到对应响应前绝不得提前发射 `TXDAT`；
+      发射 `TXDAT` 时 `TxnID` 必须回填响应中给出的 `DBID`（而非原请求 `TxnID`），且多 beat `DataID` 序列合法完整。
+    formal_hint: |
+      (txdat_wb_fire) |-> (dbid_seen && txdat.txnid == resp.dbid)
+    exceptions_and_waivers:
+      - 不涉及 RN 写数据发射的只读/纯接收模块
+    trigger_recipe: |
+      并发发起 ≥2 笔写事务并故意分配与原 `TxnID` 全异的 `DBID`（且乱序返回 `DBIDResp`），
+      验证 `TXDAT` 严格等待 `DBID` 到达、精确回填 `DBID` 且全部 `DataID` 覆盖无重无漏。
+    observation_points: |
+      `TXREQ.TxnID`、`RXRSP.DBID`、`TXDAT.TxnID`/`TgtID`/`DataID`/`BE`/`Data` 逐拍配对。
+    classic_pitfall: |
+      提前发送 `TXDAT` 或将原请求 `TxnID` 误填进 `TXDAT.TxnID` 造成数据写入错槽。
+    violation_severity_hint: critical
+    best_layer: ut
+    source_ref: CHI 写数据 DBID 握手原则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；写事务 {tx} 提前发射或 DBID 回填错误（实测 {actual}，期望 {expected}）。
+      请确认修复 DBID 门控与标识回填，或书面豁免 {id}。
+
+  - id: L-CHI-ORDER-STASH-01
+    pack: chi
+    version: "0.1.0"
+    title: Order/ExpCompAck 与 Stash 标志须严格匹配协议语义
+    applies_when:
+      - 模块收发带 `Order`/`ExpCompAck` 的 CHI 请求或支持 `SnpStash*`/`StashOnce*` 提示
+    statement: |
+      `Order` 与 `ExpCompAck` 组合须满足事务类型合法性（如带 `Order!=0` 的请求按协议等待要求响应）；
+      对于 `SnpStash*` 类探测，无论是否接纳数据预装，都必须按协议返回合法响应并在嵌套写回时保持元数据一致。
+    formal_hint: |
+      (txreq_fire) |-> legal_order_expcompack(opcode, order, exp_comp_ack)
+    exceptions_and_waivers:
+      - 未实现 Stash 或 Order 字段恒 0 的简化接口
+    trigger_recipe: |
+      1. 覆盖 `Order` 全取值与 `ExpCompAck` 合法组合，核对请求与响应字段；
+      2. 在稳态、缺失与写回在途状态下分别注入 `SnpStashUnique`/`SnpStashShared`，核对响应与后续元数据一致性。
+    observation_points: |
+      `TXREQ.Order`/`ExpCompAck`、`SnpResp`/`SnpRespData` 以及随后本地读/探测观察到的元数据。
+    classic_pitfall: |
+      把 `SnpStashShared` 嵌套在 `WriteBackFull` 中时漏改状态或发错响应类型造成数据丢失。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: CHI 有序与 Stash 事务原则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；Order/Stash 场景 {scenario} 编码或状态错误（{actual}）。
+      请确认修正标志合法性与嵌套响应，或书面豁免 {id}。
+
+  - id: L-CHI-MEMATTR-01
+    pack: chi
+    version: "0.1.0"
+    title: MemAttr（Allocate/Cacheable/Device/EWA）与维护请求属性须准确合法
+    applies_when:
+      - 模块生成或转发 CHI `TXREQ.MemAttr`（含 Cache/MMIO 桥接与 CMO 转换）
+    statement: |
+      `MemAttr` 的四位组合必须严格遵守协议合法性（如 Device 事务禁止违规置位 `Cacheable`/`Allocate`，
+      且 CMO 转换 `CleanShared`/`CleanInvalid` 等的 `EWA`/早期写确认语义须准确符合规范要求）。
+    formal_hint: |
+      (txreq_fire) |-> legal_chi_memattr(opcode, memattr, src_attr)
+    exceptions_and_waivers:
+      - 不驱动 `MemAttr` 的内部辅助模块
+    trigger_recipe: |
+      逐一驱动 Cacheable、Non-Cacheable、Device 以及 CMO Clean/Flush/Inval 事务，
+      检查输出 `MemAttr` 每一位（`Allocate`/`Cacheable`/`Device`/`EWA`）与下游协议检查器一致性。
+    observation_points: |
+      输出 `TXREQ.Opcode` 与 `TXREQ.MemAttr[3:0]` 以及对应 `Order` 字段组合。
+    classic_pitfall: |
+      将维护操作转换为 `CleanShared`/`CleanInvalid` 时错误设置 `EWA`；或把非缓存普通 DRAM 误标成 Device 引发断言。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: CHI MemAttr 合法性原则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；事务 {op} 生成非法/失真 MemAttr={actual}（期望 {expected}）。
+      请确认修正 MemAttr 映射与 EWA 设置，或书面豁免 {id}。
+
+  - id: L-CHI-SACTIVE-LINK-01
+    pack: chi
+    version: "0.1.0"
+    title: 链路启停握手与 SACTIVE 活性信号须真实反映在途状态
+    applies_when:
+      - 模块管理 CHI 链路层 `TXLINKACTIVEREQ`/`TXLINKACTIVEACK`、`RXLINKACTIVEREQ`/`RXLINKACTIVEACK` 或 `SACTIVE`
+    statement: |
+      当链路处于 STOP/DEACTIVATE 态时，不得发送新的协议 flit；从 DISABLED 向 CONNECT 迁移前
+      `SACTIVE` 须先行拉高，CONNECT 过渡态禁止早发不合规一致性请求；退出激活前须完成全部 `L-Credit` 归还，
+      且收到断开 ack 后须等待所有在途一致性事务完成方可真正断链，期间 `SACTIVE` 须保持置位。
+    formal_hint: |
+      (link_stopped) |-> (!tx_flit_valid);
+      (has_inflight_tx) |-> tx_sactive
+    exceptions_and_waivers:
+      - 无链路启停状态机的内部子模块
+    trigger_recipe: |
+      在 RUN、DEACTIVATE 请求、仍有在途事务、以及排空后 STOP 四种状态下遍历链路握手，
+      核对 credit 归还完整性、flit 静音性与 `SACTIVE` 电平。
+    observation_points: |
+      `LINKACTIVEREQ`/`ACK`、`SACTIVE`、`FLITV`/`FLITPEND` 以及 `LCRDV` 归还总量。
+    classic_pitfall: |
+      RX 停用期间提前拉低 `ACK` 截断最后一拍信用归还；或在仍有待处理在途事务时提前清零 `TXSACTIVE`。
+    violation_severity_hint: high
+    best_layer: formal
+    source_ref: CHI 链路层启停与活性原则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；链路状态 {state} 下违背启停/SACTIVE 契约（{actual}）。
+      请确认补齐排空与信用归还门控，或书面豁免 {id}。
+
+  - id: L-CHI-POISON-DCT-01
+    pack: chi
+    version: "0.1.0"
+    title: Poison/DataCheck 校验须逐拍透传且 DCT 转发目标精确匹配
+    applies_when:
+      - CHI DAT 通道携带 `Poison`/`DataCheck` 或模块支持直接数据转移（DCT，`Snp*Fwd`）
+    statement: |
+      多 beat 数据传输中的 `Poison` 或奇偶 `DataCheck` 校验错误必须在转发、合并与跨通道传递时精确保持
+      （不得只检查首拍而丢失后续拍）；执行 DCT 转发时 `TgtID`/`TxnID` 须严格取自探测给出的 `FwdNID`/`FwdTxnID`；
+      须兼容 DCT 数据先于完成提示或提示先于数据的乱序到达竞态，并保证 `DataCheck`/`Poison`/`RespErr` 跨层映射不丢错。
+    formal_hint: |
+      (dct_fwd_fire) |-> (fwd_dat.tgtid == snp.fwdnid && fwd_dat.txnid == snp.fwdtxnid)
+    exceptions_and_waivers:
+      - 关闭 `DataCheck`/`Poison` 或不支持 DCT 的配置
+    trigger_recipe: |
+      1. 在多拍数据的非首拍注入 `Poison`/校验错误，核对端到端错误透传；
+      2. 发起 `Snp*Fwd`（给与本节点不同的 `FwdNID`/`FwdTxnID`），确认转发数据包发往精确目标且状态自洽。
+    observation_points: |
+      各 beat `Poison`/`DataCheck`、以及 DCT 转发的 `TgtID`/`TxnID`/`Resp`/`PassDirty`。
+    classic_pitfall: |
+      DCT 响应把 `TgtID` 填回 HomeNode 而非 `FwdNID`；或 `SC` 等有效共享态下漏触发 forward 响应。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: CHI 数据校验与 DCT 原则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；Poison/DCT 场景 {scenario} 转发或校验错误（{actual}）。
+      请确认修复 FwdNID/FwdTxnID 填值与逐拍校验透传，或书面豁免 {id}。
+
+  - id: L-CHI-DATACHECK-ZERO-01
+    pack: chi
+    version: "0.1.0"
+    title: DAT 通道 DataCheck 校验位在全零/毒化/非满掩码载荷下须精确计算
+    applies_when:
+      - CHI DAT 通道启用 `DataCheck`（奇/偶校验）且承载含全零、毒化或部分字节使能的数据拍
+    statement: |
+      发往 DAT 通道的每一拍数据，无论载荷为全零、部分有效字节掩码（BE 非全 1）或携 Poison 标志，
+      其 `DataCheck` 字段均必须严格按协议定义的奇偶校验规则逐字节精确计算，严禁硬接为全零常量
+      或跳过无效/零值拍导致对端协议检查器报校验错。
+    formal_hint: |
+      (txdat_fire && datacheck_en) |-> (txdat.datacheck == expected_odd_parity(txdat.data))
+    exceptions_and_waivers:
+      - 配置显式关闭 `DataCheck` 且对端同意忽略该字段
+    trigger_recipe: |
+      分别驱动全零、全 1、单比特翻转、稀疏字节掩码（BE 仅置单字节）与 Poison 置位的 DAT 写回/读响应/探测数据，
+      逐字节独立重算校验位并与出口 `DataCheck` 严格比对。
+    observation_points: |
+      TXDAT 每拍 `Data`、`BE`、`Poison`、`DataCheck` 及端到端校验错误标志。
+    classic_pitfall: |
+      以偶校验代替协议要求的奇校验，或把空/零数据路径的 `DataCheck` 直接接 0 导致校验全错。
+    violation_severity_hint: critical
+    best_layer: ut
+    source_ref: CHI DAT 校验位合规约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；DAT 拍 {beat}（BE={be}）DataCheck={actual}，期望 {expected}。
+      请确认按协议逐字节计算 DataCheck，或书面豁免 {id}。
+
+  - id: L-CHI-WRITEZERO-EVICT-01
+    pack: chi
+    version: "0.1.0"
+    title: WriteNoSnpZero 冲突序列化与 WriteEvictFull 过滤同步
+    applies_when:
+      - 模块支持 `WriteNoSnpZero`、`WriteEvictFull` 或维护对应探测过滤（snoop filter）目录状态
+    statement: |
+      无探测全零写（`WriteNoSnpZero`）须在冲突监测下确保不与现有有效缓存副本竞态（且遵循零载荷优化合法性）；
+      `WriteEvictFull` 须准确区分干净驱逐与脏写回，保证互连/目录正确更新持有记录且不与同址新读越序丢数据。
+    formal_hint: |
+      (txreq_write_zero) |-> (zero_data_semantics && coherence_hazard_checked);
+      (write_evict_full) |-> directory_owner_state_consistent
+    exceptions_and_waivers:
+      - 未实现 `WriteNoSnpZero` 或 `WriteEvictFull` 的简化节点配置
+    trigger_recipe: |
+      1. 在缓存已持有副本与无副本两种状态下发射 `WriteNoSnpZero` 验证写零与冲突序列化；
+      2. 在 `WriteEvictFull` 在途期间向同一地址并发发起新读与探测，检验最终数据与目录状态。
+    observation_points: |
+      `TXREQ`/`TXDAT` 载荷与 `BE`、目录持有位更新以及并发读返回值。
+    classic_pitfall: |
+      把 `WriteEvictFull` 当成仅清目录不处理竞态的空通知，或 `WriteNoSnpZero` 漏查同址缓存副本。
+    violation_severity_hint: high
+    best_layer: it
+    source_ref: AMBA CHI 写零与驱逐事务约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；事务 {op} 在冲突窗口出现数据旧值或目录失步（{actual}）。
+      请确认补齐冲突序列化与状态更新，或书面豁免 {id}。
+
+  - id: L-CHI-PERSIST-CMO-01
+    pack: chi
+    version: "0.1.0"
+    title: 持久化维护（CleanSharedPersist）须达持久点后方可完成确认
+    applies_when:
+      - 模块发射、转发或终结持久化维护事务（如 `CleanSharedPersist`）
+    statement: |
+      `CleanSharedPersist` 必须将目标行推进至声明的持久点（Point of Persistence）并收齐下游持久确认后，
+      方可向上游返回完成响应；不得在仅到达普通一致性点（PoC）时提前宣告完成。
+    formal_hint: |
+      (persist_cmo_comp_sent) |-> (downstream_pop_ack_seen)
+    exceptions_and_waivers:
+      - 平台明确未实现持久域且将请求按规范降级/报错处理的配置（须附契约证据）
+    trigger_recipe: |
+      发起 `CleanSharedPersist` 并暂缓下游持久内存确认响应，验证完成响应严格等待持久点确认后才返回，
+      期间并发访问不破坏持久数据顺序。
+    observation_points: |
+      维护请求发射、下游持久确认与向上游 `Comp` 返回的严格拍点先后序。
+    classic_pitfall: |
+      复用普通 `CleanShared` 状态机在 PoC 提前发出完成应答，破坏断电持久保证。
+    violation_severity_hint: high
+    best_layer: it
+    source_ref: AMBA CHI 持久化维护完成点约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；持久化维护 {tx} 未等持久点确认即返回完成（{actual}）。
+      请确认对齐持久域确认门控，或书面豁免 {id}。
+
+  - id: L-CHI-RETRY-LIVELOCK-01
+    pack: chi
+    version: "0.1.0"
+    title: 多节点 RetryAck/PCrdGrant 竞争下信用不泄漏且无活锁饥饿
+    applies_when:
+      - 互连节点或主端支持多请求并发 `RetryAck` 与 `PCrdGrant` 调度
+    statement: |
+      多个节点持续触发 `RetryAck` 时，每个被承诺的 `PCrdGrant` 信用必须与对应 `PCrdType` 精确配对回收
+      （不得因异常/取消/丢 flit 泄漏信用导致永久停发），且仲裁调度须保证受重试请求在有限窗口内获授推进无活锁。
+    formal_hint: |
+      (retry_ack_issued) |-> eventually(matched_pcrd_grant_and_progress)
+    exceptions_and_waivers:
+      - 单节点固定无重试直连接口
+    trigger_recipe: |
+      将下游跟踪表长期压满以触发多源连续 `RetryAck`，随机穿插取消与 `PCrdType` 交错发放，
+      排空后核对信用总量归零守恒且所有挂起请求均完成无活锁。
+    observation_points: |
+      各类型 `PCrdGrant` 发放/消耗计数、重试次数收敛性及全部事务完成情况。
+    classic_pitfall: |
+      某分支丢弃了已分配信用却未归还，使可用信用单调递减至 0 引发全系统停摆。
+    violation_severity_hint: critical
+    best_layer: formal
+    source_ref: AMBA CHI 重试信用防泄漏与防活锁约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；多源重试竞争下发生信用泄漏或活锁（{actual}）。
+      请确认补齐全分支信用回收与公平调度，或书面豁免 {id}。
+
+  - id: L-CHI-ATOMICS-01
+    pack: chi
+    version: "0.1.0"
+    title: CHI 远端原子操作对齐、端序不变性、双倍载荷与读错中止
+    applies_when:
+      - 模块发射、转发或执行 `AtomicStore`/`AtomicLoad`/`AtomicSwap`/`AtomicCompare` 事务
+    statement: |
+      `AtomicStore`/`AtomicLoad`/`AtomicSwap` 请求地址须按出站数据宽度对齐，而 `AtomicCompare`（携比较值与交换值双倍载荷）
+      地址须按入站元素宽度对齐；字节排布须严格遵循 `Endian` 字段字节不变性；读改写阶段若遭遇 `DataCheck`/数据错误，
+      须通过合规错误响应（`DBIDResp`/`CompDBIDResp`/`CompData`）中止原子写入以防静默损坏内存。
+    formal_hint: |
+      (txreq_atomic_compare) |-> aligned(addr, inbound_elem_size);
+      (atomic_rmw_read_err) |-> (!mem_mutated && err_resp_returned)
+    exceptions_and_waivers:
+      - 不支持 CHI 远端原子事务的节点配置（标 NOT_APPLICABLE）
+    trigger_recipe: |
+      遍历四类原子事务、小/大端 `Endian` 配置、`AtomicCompare` 相等/不等与双倍载荷对齐边界，
+      并在 RMW 读阶段注入 `DataCheck`/数据错校验中止更新与响应错误码。
+    observation_points: |
+      `TXREQ.Addr`/`Size`/`Endian`、`TXDAT` 字节通道、`CompData`/`DBIDResp` `RespErr` 及目标内存回读值。
+    classic_pitfall: |
+      错把 `AtomicCompare` 的地址对齐要求按出站双倍数据宽度检查；或读phase 校验错后仍写回损坏结果。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: AMBA CHI 远端原子事务对齐与错误处理约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；CHI 原子事务 {op} 对齐/端序/错误中止错误（{actual}）。
+      请确认修复对齐校验、字节排布与错误中止，或书面豁免 {id}。

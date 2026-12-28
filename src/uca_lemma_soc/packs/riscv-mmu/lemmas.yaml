@@ -1,0 +1,460 @@
+# RISC-V MMU / TLB / PTW / PBMT / Svnapot Constraint Lemmas (riscv-mmu@0.1.0)
+# Distilled from public RISC-V Privileged specs (original wording, no verbatim copy).
+
+lemmas:
+  - id: L-RVMMU-CANON-01
+    pack: riscv-mmu
+    version: "0.1.0"
+    title: 非规范虚拟地址与 PTE 保留高位/未对齐大页须准确报页错
+    applies_when:
+      - 模块实现 Sv39/Sv48/Sv57 地址检查或页表项（PTE）合法性解码
+    statement: |
+      超出当前翻译模式规范范围（non-canonical）的 VA 必须触发对应页错（而非静默截断命中）；
+      PTE 中规范保留且必须为 0 的高位、无效权限组合（如 R=0, W=1）、以及大页 PPN 低位未对齐必须按规范触发 page fault / guest-page fault（不得误报 access fault）；
+      预故障（如非规范 VA）清除未命中标志时必须同步门控下游发射向量禁止投机发起页表遍历，且缓存的中间页表指针与控制寄存器基址 PPN（如 `vsatp.PPN`）每次复用均须重查越界（禁截断回卷）。
+    formal_hint: |
+      (!is_canonical(va) || pte_reserved_nonzero(pte) || bad_superpage_align(pte)) |-> page_or_guest_fault
+    exceptions_and_waivers:
+      - 已启用扩展（如 Svpbmt、Svnapot）合法占用的对应高位（须按当前开关门控校验）
+    trigger_recipe: |
+      分别构造：非规范高半区翻转 VA、PTE 保留高位非零（含关闭 Svpbmt/Svnapot 时）、`R=0,W=1`、以及 2M/1G 大页未对齐 PPN，
+      核对返回精确异常类型（PF/GPF 而非 AF）且不回填非法表项入 TLB。
+    observation_points: |
+      异常标志与 cause（区分 PF / GPF / AF）以及是否错误写入 TLB/页表缓存。
+    classic_pitfall: |
+      仅在 leaf 检查保留高位而漏掉 non-leaf；或把 `only_stage1` 的 PPN 未对齐误判成 access fault。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V Privileged Spec Sv39/48/57 规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；非法地址/PTE {inp} 实测返回 {actual}（期望 {expected}）。
+      请确认补齐合法性检查并区分 PF/GPF/AF，或书面豁免 {id}。
+
+  - id: L-RVMMU-PMP-PMA-01
+    pack: riscv-mmu
+    version: "0.1.0"
+    title: 各级隐式页表读取与越界 GPA 均须通过 PMP/PMA 检查
+    applies_when:
+      - PTW/TLB/HPTW 发起多级页表内存读取或输出物理地址给 PMP/PMA 检查
+    statement: |
+      不仅最终翻译出的物理地址，页表遍历期间的每一次隐式内存读取（含 G-stage 翻译 VS 页表本身的地址）
+      都必须执行 PMP/PMA 权限检查；越界 GPA（超出 `hgatp` 支持宽度）必须按规范报对应 GPF/AF，不得静默回绕截断；
+      当启用虚存与二级内存权限表（MPT）时不得旁路校验，且叶 PTE PPN 超物理地址宽度时的 AF 与 A/D PF 优先级须合规。
+    formal_hint: |
+      (ptw_mem_req(pa)) |-> pmp_pma_checked(pa);
+      (gpa_out_of_range) |-> fault_no_wrap
+    exceptions_and_waivers:
+      - 明确由外部总线返回 access fault 覆盖的物理范围（须验证 PTW 正确接回并上报 AF）
+    trigger_recipe: |
+      1. 在第 1/2/3 级页表以及二次隐式访存上分别布置 PMP 拒绝区域，验证准确上报 AF 且不回填 TLB；
+      2. 切换 `hgatp` 模式后构造超出 GPA 位宽的地址（含命中页表缓存场景），确认报故障而非高位截断。
+    observation_points: |
+      PMP 检查请求地址与次数、最终异常类型（AF vs GPF）、以及页表缓存/TLB 是否有非法回填。
+    classic_pitfall: |
+      只在最终叶项检查 PMP 而漏检二次隐式页表读取；或 `l1Hit` 缓存命中路径跳过 GPA 位宽越界检查。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V PMP/PMA 与两阶段翻译规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；路径 {stage}（pa/gpa={addr}）漏过 PMP/PMA 或越界检查（{actual}）。
+      请确认补齐隐式访存与命中路径检查，或书面豁免 {id}。
+
+  - id: L-RVMMU-PBMT-01
+    pack: riscv-mmu
+    version: "0.1.0"
+    title: PBMT 属性（NC/IO）须在数据访存与隐式页表遍历中正确生效
+    applies_when:
+      - 系统支持 `Svpbmt`（PBMT=PMA/NC/IO）并影响缓存性或页表读取路径
+    statement: |
+      当页表项指定 `PBMT=NC` 或 `PBMT=IO` 时，下游属性必须按规范覆盖默认可缓存 PMA（`IO` 保持非缓冲强序）；
+      在两阶段翻译中，G-stage 的 `PBMT=NC/IO` 对客体页表读取也须正确应用，不得无视 PBMT 直接命中旧可缓存副本；
+      当 `PMA=普通内存 + PBMT=IO/NC` 叠加时，桥接不得降级为可缓冲、取指侧须门控校验/预查路径，跨页与受限 LR/SC 须保证正确性与前向进度。
+    formal_hint: |
+      (pbmt_is_nc_or_io(pte)) |-> (effective_memtype_not_cacheable)
+    exceptions_and_waivers:
+      - 未实现 `Svpbmt`（须验证保留 PBMT 位按 `L-RVMMU-CANON-01` 报页错）
+    trigger_recipe: |
+      在 PMA 为普通可缓存 DRAM 的地址上配置 `PBMT=NC` 与 `PBMT=IO`（覆盖普通访存与 G-stage 映射的 VS 页表），
+      检查下游属性信号与是否错误绕过 NC/IO 语义走普通缓存。
+    observation_points: |
+      输出 `pbmt`/内存属性、缓存绕过控制以及异常/属性合并结果。
+    classic_pitfall: |
+      仅在数据最终叶项透传 PBMT 而隐式读取 VS 客体页表时忘记携带 G-stage PBMT，导致仍当可缓存内存处理。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V Svpbmt 扩展规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；PBMT={pbmt} 在 {path} 上未生效（实测属性 {actual}）。
+      请确认贯通 PBMT 至数据与隐式页表读取路径，或书面豁免 {id}。
+
+  - id: L-RVMMU-2STAGE-PRIO-01
+    pack: riscv-mmu
+    version: "0.1.0"
+    title: 两阶段翻译故障优先级准确且 mtval2/htval 反映精确故障 GPA
+    applies_when:
+      - 模块实现 RISC-V H 扩展的两阶段地址翻译（`all_stage`/`only_stage1`/`only_stage2`）
+    statement: |
+      当 VS-stage 与 G-stage 异常同时发生时，必须严格遵守规范阶段优先级（不得让最终 GPA 的 G-stage 访问错覆盖更早的 VS-stage 页错）；
+      G-stage 故障时上报的 `gpaddr` 须精确区分“直接翻译叶项故障”与“隐式读取 VS 页表故障（取 PTE 物理地址，而非取指偏移 VA）”；
+      `htval`/`mtval2` 直接 CSR 写须清除合法值不可达位，全 Bare 下虚拟化显式访存（`HLV`/`HSV`/`HLVX`）不得挂死。
+    formal_hint: |
+      (vs_pf && final_gpa_g_af) |-> (reported == vs_pf)
+    exceptions_and_waivers:
+      - 不支持虚拟化/H 扩展的单阶段 MMU（标 NOT_APPLICABLE）
+    trigger_recipe: |
+      1. 构造 VS-stage PF 与最终 GPA 的 G-stage AF/GPF 同拍触发，检查上报 cause；
+      2. 分别触发 non-leaf VS PTE 读取 GPF、跨页指令 GPF、以及写 `satp` 后首拍取指 GPF，逐位核对 `gpaddr`/`htval`/`mtval2`。
+    observation_points: |
+      异常 cause（PF/GPF/AF）、`gpaddr` 完整位宽与对齐，以及隐式页表标志。
+    classic_pitfall: |
+      隐式读取 VS 页表发生 GPF 时混入了指令取指偏移或按符号扩展 VA 格式化 `mtval2`；或阶段优先级写反。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V Hypervisor 两阶段翻译规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；两阶段场景 {scenario} 故障优先级或 gpaddr 错误（{actual}）。
+      请确认修复阶段裁决与 gpaddr 来源，或书面豁免 {id}。
+
+  - id: L-RVMMU-SECTOR-TAINT-01
+    pack: riscv-mmu
+    version: "0.1.0"
+    title: 页表访问错或 PMP 错不得把陈旧/部分扇区 PTE 填入缓存
+    applies_when:
+      - 页表缓存（L2TLB/PTWCache/LLPTW）按多 PTE 扇区（sector）或 cache line 粒度批量回填
+    statement: |
+      当页表读取返回 access fault、PMP 错误或部分扇区校验失败时，不得将携带陈旧位或错位标志的扇区 PTE
+      以合法可命中项回填至缓存供后续翻译使用；后续访问同扇区相邻槽位也必须准确感知故障状态，
+      槽位复用遇错误时须显式清零残留 `G`/`N`/旧扇区属性；多粒度缓存并存命中须互斥裁决，严禁按位 OR 混合 PPN/权限。
+    formal_hint: |
+      (ptw_refill_af_or_pmp_fault(slot)) |=> !(hits_stale_valid_pte(slot))
+    exceptions_and_waivers:
+      - 无多 PTE 扇区缓存的单条直通 PTW
+    trigger_recipe: |
+      先在扇区缓存中预热旧有效 PTE，再触发同扇区带 AF/PMP 错误的页表回填，
+      随后立即再次翻译该槽位及相邻槽位，确认未命中陈旧/污染 PTE 且错误准确上报。
+    observation_points: |
+      首次与二次翻译的命中/异常结果，以及扇区缓存写使能与各槽有效位。
+    classic_pitfall: |
+      只将故障标志绑在触发请求主槽上，其余同 cacheline 扇区槽仍写入了脏/陈旧 PTE 位。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: 页表扇区缓存错误处理经验
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；故障页表回填后槽位 {slot} 仍命中陈旧 PTE 或丢失故障（{actual}）。
+      请确认按错误屏蔽或污染标记整扇区回填，或书面豁免 {id}。
+
+  - id: L-RVMMU-AD-LEAF-01
+    pack: riscv-mmu
+    version: "0.1.0"
+    title: A/D 位与读写执行/HLV/HLVX 权限组合严格按规范判定
+    applies_when:
+      - TLB/PTW 判定 `R/W/X/U/G/A/D`、`MXR`/`SUM` 或虚拟化 `HLV`/`HLVX` 权限
+    statement: |
+      缺少 `A=1`（或写访问缺少 `D=1`）时必须触发对应页错（或按硬件 AD 更新扩展完成原子更新）；
+      `U`/`S`、`SUM`、`MXR` 与 `HLVX`（仅凭 X 权读）权限判定须精准一致，不得误放行或误拦截；
+      隐式二阶段页表读不得受 `MXR`/`SUM` 放宽，且 `V=1` 但故障的 PTE 禁止保留 `G=1` 跨 ASID 共享。
+    formal_hint: |
+      (pte_valid && (!pte_a || (is_store && !pte_d)) && !hw_ad_update) |-> page_fault
+    exceptions_and_waivers:
+      - 明确启用硬件自动置 A/D 位（`Svadu`）时验证原子置位且不误报页错
+    trigger_recipe: |
+      逐项覆盖 A=0、D=0（读 vs 写）、U=1（S 态 `SUM=0/1`）、`R=0,X=1`（`MXR=0/1` 及 `HLVX`）组合，
+      核对命中/异常与（若支持）A/D 回写结果。
+    observation_points: |
+      翻译命中/异常 cause、返回权限标志以及页表 A/D 写回请求。
+    classic_pitfall: |
+      缓存命中复用普通 load 权限检查漏判 `HLVX` 或 `MXR`；或 `SUM=1` 时误放行了 U 页取指。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V Privileged Spec 页表权限规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；权限组合 {perm_case} 实测结果 {actual}（期望 {expected}）。
+      请确认对齐权限真值表，或书面豁免 {id}。
+
+  - id: L-RVMMU-SFENCE-01
+    pack: riscv-mmu
+    version: "0.1.0"
+    title: SFENCE.VMA/HFENCE/flush 须精准失效目标表项且不留孤儿 PTW 响应
+    applies_when:
+      - TLB/PTW/页表请求过滤缓冲支持 `SFENCE.VMA`、`HFENCE.*` 或上下文切换 flush
+    statement: |
+      刷新发生时必须清除所有匹配 ASID/VMID/VA 范围的缓存项（按 `(VA, ASID/VMID)` 四组合精确执行：`VA!=0` 须清掉匹配地址的 `G=1` 全局项，仅 `VA==0 && ASID!=0` 才保留 `G=1`）；
+      同拍到达的旧 PTW/二阶段响应须遵循 `kill > install` 优先且孤儿响应禁覆写新故障；批量失效（如 `sinval.vma`）期间重试路径不得丢弃待重发 miss。
+    formal_hint: |
+      (sfence_done && old_ptw_inflight) |=> (!refills_old_entry && !hits_invalidated_entry)
+    exceptions_and_waivers:
+      - 无缓存的纯组合译码或单次请求直通单元
+    trigger_recipe: |
+      1. 填满多 ASID/VMID 与 global 项；在 PTW 在途等待内存返回期间发起 `SFENCE.VMA`/`HFENCE` 与同拍新请求；
+      2. 晚 1..k 拍返回旧 PTW 响应，确认未污染 TLB 且未错配给刷新后的新请求；
+      3. 验证刷新后再查旧地址触发重新遍历，未命中作用域外条目按约定保留。
+    observation_points: |
+      刷新后重查是否重新发 PTW、旧响应是否被丢弃不写 TLB、以及新请求的 ID/响应配对准确性。
+    classic_pitfall: |
+      flush 仅清了 TLB 阵列而漏标记在途 PTW/请求过滤缓冲条目，导致迟到的旧响应重新填回 TLB 或串给新请求。
+    violation_severity_hint: high
+    best_layer: formal
+    source_ref: RISC-V SFENCE.VMA / HFENCE 一致性规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；刷新场景 {scenario} 后出现旧表项复活或孤儿响应错配（{actual}）。
+      请确认同步拦截在途响应与刷新范围，或书面豁免 {id}。
+
+  - id: L-RVMMU-NAPOT-01
+    pack: riscv-mmu
+    version: "0.1.0"
+    title: Svnapot（N=1）编码、范围匹配与禁用态保留位检查须准确
+    applies_when:
+      - MMU/TLB/PTW 声明或解析 `Svnapot` 大页连续位（PTE `N` 位与 PPN 低位模式）
+    statement: |
+      启用 `Svnapot` 且 `N=1` 时须校验规范要求的支持粒度（如 64KiB 对应的 PPN 低位模式），
+      非法组合或未启用 `Svnapot` 时 `N=1` 须报页错；命中时返回物理地址低位须由 VA 正确拼接且跨槽不串扰；
+      `V=0` 无效页绝不得因其余位形态似 NAPOT 而将整块 64KiB 区域扩散标错，扇区缓存禁与 4KiB 项混装同一槽位，
+      两阶段 `N` 合成与客户 PPN 替换须校验翻译阶段，异常或槽位复用须清零残留 `N` 位。
+    formal_hint: |
+      (pte_n && !svnapot_en) |-> page_fault;
+      (pte_n && svnapot_en && bad_ppn_pattern) |-> page_fault
+    exceptions_and_waivers:
+      - 未实现 `Svnapot`（须验证 `N=1` 作为保留高位报页错）
+    trigger_recipe: |
+      覆盖 `N=1` 合法 64KiB 范围两端地址、非法 PPN 低位组合、以及关闭 `Svnapot` 开关时的 `N=1` PTE，
+      检查异常判定与翻译出的 PA 低位拼接。
+    observation_points: |
+      异常标志、TLB 回填元数据以及翻译输出物理地址全位宽。
+    classic_pitfall: |
+      回填缓存时丢失 `napot` 元数据或把非零偏移误替换为固定基址。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V Svnapot 扩展规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；Svnapot 场景 {scenario} 判定或 PA 拼接错误（{actual}）。
+      请确认补齐编码检查与元数据保存，或书面豁免 {id}。
+
+  - id: L-RVMMU-SATP-BARE-01
+    pack: riscv-mmu
+    version: "0.1.0"
+    title: Bare 模式/M 态直通与 satp/MPRV 切换边界不得复用旧翻译
+    applies_when:
+      - MMU 依据 `satp.MODE`、`hgatp.MODE`、`MPRV`/`MPP` 与当前特权级决定是否启用翻译
+    statement: |
+      处于 `Bare` 模式或 M 态（非 `MPRV` 低特权数据访存）时，物理地址须直接等于输入地址且绕过页表查找；
+      `satp`/`hgatp`/`MPRV` 切换后首拍新访问不得复用旧模式的缓存翻译或按错模式格式化异常地址。
+    formal_hint: |
+      (effective_bare_mode) |-> (pa == va && !ptw_issued)
+    exceptions_and_waivers:
+      - 固定启用单一翻译模式且无 Bare 切换的专用测试壳
+    trigger_recipe: |
+      在 Sv39/Sv48/Bare 与 `MPRV=0/1` 间背靠背切换，紧接在切换后第 1 拍发射取指与读写访问，
+      验证直通地址精确性、异常 cause 与 `mtval2`/`htval` 格式。
+    observation_points: |
+      翻译 bypass 行为、输出 PA、PTW 发起标志与切换首拍异常格式。
+    classic_pitfall: |
+      写 `satp` 后首拍取指仍沿用上一拍旧模式格式化 `mtval2`/`htval`；或 M 态取指误受 `MPRV` 影响。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V Privileged Spec satp/MPRV 规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；模式切换 {transition} 后首拍翻译或异常错误（{actual}）。
+      请确认同步模式寄存器与首拍门控，或书面豁免 {id}。
+
+  - id: L-RVMMU-PTW-COALESCE-01
+    pack: riscv-mmu
+    version: "0.1.0"
+    title: 并发同地址 PTW 合并唤醒与故障隔离不得漏醒或串槽
+    applies_when:
+      - LLPTW/PTW 合并多个并发未命中页表请求或复用共享等待槽
+    statement: |
+      多笔指向同一页表地址的并发请求合并到同一等待槽时，回填完成后必须逐一唤醒全部等待者且返回一致结果；
+      其中一路被取消/flush 或部分通道匹配失败时，不得清掉其他活跃等待槽、不得用按位 OR 混淆槽索引，也不得漏醒导致挂死。
+    formal_hint: |
+      (coalesced_group && ptw_resp_done) |-> (all_non_killed_waiters_replied_exactly_once)
+    exceptions_and_waivers:
+      - 无合并能力的串行单在途 PTW
+    trigger_recipe: |
+      并发向同页表地址发起 ≥2 笔不同 ID 请求（混杂一路中途 flush 与另一路持续等待），
+      再制造同槽双状态命中边界，核对未取消请求均准确收到自身 ID 的响应且无多余/错误槽清空。
+    observation_points: |
+      合并槽位占用、每个请求 ID 的返回次数与 PTE/异常、以及空槽是否被误清或误路由。
+    classic_pitfall: |
+      多条匹配槽的指针按位 OR 合并清除了无关空槽；或同槽单路取消清掉了整个合并项导致兄弟请求永不返回。
+    violation_severity_hint: high
+    best_layer: formal
+    source_ref: 并发页表遍历合并经验
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；PTW 合并场景 {scenario} 出现漏醒/串槽/误清（{actual}）。
+      请确认修复等待位图与精确索引路由，或书面豁免 {id}。
+
+  - id: L-RVMMU-PMASK-01
+    pack: riscv-mmu
+    version: "0.1.0"
+    title: 指针掩码在各阶段翻译、TLB 标签与按地址失效间须保持统一视图
+    applies_when:
+      - 处理器或 MMU 支持可变位宽指针掩码（`PMLEN>0`），高位 tag 位不参与有效地址形成
+    statement: |
+      指针掩码生效时，进入一阶段、二阶段翻译的入口地址、TLB/页表缓存的 VPN 标签存储与命中比较、
+      以及按地址失效（`SFENCE.VMA`/`HFENCE.*`）必须采用完全一致的掩码后规范地址视图；高位 tag
+      既不得参与页表索引，也不得导致带 tag 指针填入的表项逃逸无 tag 地址发起的按地址失效；
+      切换 `PMM`/指针掩码宽度无需额外执行 `SFENCE.VMA` 即须立即生效；拆分访存与 CBO 须统一应用掩码，
+      异常上报时对适用地址写入 `stval` 须应用 pointer masking，而陷入入口向量（如 `stvec`）不得被掩码修改。
+    formal_hint: |
+      (pmlen > 0) |-> (tlb_tag_vpn == vpn(masked(va)) && sfence_va_cmp == masked(va))
+    exceptions_and_waivers:
+      - 不支持指针掩码（`PMLEN==0`）的实现（标 NOT_APPLICABLE）
+    trigger_recipe: |
+      1. 在 `PMLEN>0` 下用带非零高位 tag 的指针访存触发 TLB 回填，再用清零 tag 的同有效地址执行按地址失效并改写页表，验证读到新映射；
+      2. 在两阶段虚拟化低特权态用带 tag 指针访存，核对二阶段页表索引未受 tag 污染。
+    observation_points: |
+      TLB 写入/命中的 VPN 标签、按地址失效命中结果以及二阶段输入 GPA。
+    classic_pitfall: |
+      仅在最终规范性检查前掩码，却把原始未掩码 VPN 存进 TLB 标签或送入二阶段入口。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V 指针掩码与虚拟内存一致性约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；PMLEN 场景 {scenario} 下 tag 逃逸失效或污染翻译（{actual}）。
+      请确认统一掩码后地址视图，或书面豁免 {id}。
+
+  - id: L-RVMMU-AUX-CACHE-01
+    pack: riscv-mmu
+    version: "0.1.0"
+    title: 辅助安全位图缓存与并发合并路径须隔离、原子并防污染
+    applies_when:
+      - MMU 配套维护辅助安全位图、页权限位图或域隔离元数据缓存并支持失效与重复请求合并
+    statement: |
+      失效同拍到达的位图回填须完整原子写入或整体作废（禁仅置 valid 留旧数据）；重复未命中合并旁路与延迟唤醒
+      必须同时校验失效世代与请求归属 ID，禁被旧响应劫持或错用他人检查结果；遭 PMP/PMA/总线拒绝的位图读严禁写入缓存；
+      位图读取故障不得掩蔽相邻非法 PTE 的页错，且索引位图用的页级 `level` 位宽须覆盖最高支持页级。
+    formal_hint: |
+      (flush_same_cycle_refill) |-> (atomic_install || full_abort);
+      (aux_read_denied) |-> (!cached_in_aux)
+    exceptions_and_waivers:
+      - 无辅助权限/安全位图缓存的常规 MMU 实现（标 NOT_APPLICABLE）
+    trigger_recipe: |
+      1. 在回填与 `sfence` 同拍重叠窗口发新查询，验证 valid 与载荷一致且不命中禁用页；
+      2. 构造并发同索引位图未命中并在途穿插 `sfence` 与乱序响应，检验归属隔离；
+      3. 令位图物理页遭 PMP 拒绝后失效重访，并在同扇区混放非法 PTE 与位图错验证异常优先级；
+      4. 在最高级大页触发位图检查核验 `level` 未截断。
+    observation_points: |
+      辅助缓存 valid/载荷一致性、合并唤醒归属、PMP 错后缓存状态、异常 cause 与 `level` 位宽。
+    classic_pitfall: |
+      合并旁路仅比地址忽略归属 ID 与 flush 锁存；或 valid 置位漏乘 `!flush` 而数据写使能乘了 `!flush`。
+    violation_severity_hint: critical
+    best_layer: formal
+    source_ref: MMU 辅助安全位图缓存隔离约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；辅助位图场景 {scenario} 出现污染/劫持/错优先级（{actual}）。
+      请确认补齐原子回填、世代归属与错误禁入，或书面豁免 {id}。
+
+  - id: L-RVMMU-FAULT-RETIRE-01
+    pack: riscv-mmu
+    version: "0.1.0"
+    title: 两阶段补查状态机须有界退出且隐式 PTE 故障 GPA 来源纯净
+    applies_when:
+      - MMU 对两阶段故障维护补查 GPA 状态机，或服务跨边界/首元素失败向量/取指异常
+    statement: |
+      补查状态机在面对连续页（NAPOT）、跨边界非对齐、非首元素故障/调试触发器或失效取消时必须有界退出并清零旧标志，
+      禁止活锁/死锁或跨失效污染后续异常；隐式读取一阶段页表触发二阶段故障时，上报的故障 GPA 必须纯粹源自
+      PTE 客户物理地址，严禁混入原数据元素偏移、非对齐尾偏移或指令半字偏移。
+    formal_hint: |
+      (implicit_pte_g_fault) |-> (reported_gpa == pte_gpa_no_data_offset);
+      (gpa_lookup_fsm_active && cancel_or_trigger_or_napot) |-> eventually(!gpa_lookup_fsm_active)
+    exceptions_and_waivers:
+      - 无两阶段翻译或无补查 GPA 状态机的单阶段实现（标 NOT_APPLICABLE）
+    trigger_recipe: |
+      1. 背靠背发射触发二阶段故障的跨边界非对齐 store 与连续页访存，验证有界陷入；
+      2. 对首元素故障向量加载在非首活跃元素上注入二阶段页错与触发器，核验退出且隐式非叶 PTE 故障 GPA 未加偏移；
+      3. 在补查窗口插入 `sfence.vma`/`sinval.vma` 验证后续无挂死、无陈旧 GPA。
+    observation_points: |
+      补查状态机退出拍点、是否有活锁/死锁，以及 `mtval2`/`htval` 精确 GPA。
+    classic_pitfall: |
+      在异常汇总末尾无条件把数据元素偏移或 `+2` 取指偏移叠加到 `gpaddr` 上；或退出条件漏掉触发器/NAPOT 分支。
+    violation_severity_hint: high
+    best_layer: formal
+    source_ref: RISC-V 两阶段故障补查与 GPA 纯净性约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；补查/隐式 PTE 场景 {scenario} 出现挂死或 GPA 污染（{actual}）。
+      请确认补齐退出条件并隔离 GPA 来源，或书面豁免 {id}。
+
+  - id: L-RVMMU-SVADU-GPERM-01
+    pack: riscv-mmu
+    version: "0.1.0"
+    title: Svadu 硬件原子更新 A/D 位前须先过 G 阶段写权限且禁递归死锁
+    applies_when:
+      - MMU 启用 `Svadu`（硬件自动更新页表 A/D 位）并支持两阶段地址翻译（H 扩展）
+    statement: |
+      硬件在两阶段翻译中尝试原子置位客体（VS-stage）页表项的 A/D 位前，必须先确认对应 PTE 所在页的
+      二阶段（G-stage）写权限与 PMP/PMA 合法；若二阶段为只读或拒绝，必须立即报 GPF/AF 而不得先篡改客体页表，
+      且原子更新过程遇到故障不得引发递归页错死锁。
+    formal_hint: |
+      (svadu_vs_pte_update && !gstage_write_perm) |-> (gstage_fault && !vs_pte_mutated)
+    exceptions_and_waivers:
+      - 使用软件管理 A/D 位（`Svade`）的实现（仍须验证缺 A/D 报页错不改内存）
+    trigger_recipe: |
+      将客体 PTE 设为 `A=0` 或 `D=0`，同时把存放该客体 PTE 的 GPA 页在 G-stage 映射为只读或不可写，
+      发起 load/store 验证精确报二阶段故障且客体内存中原 PTE 保持未改写。
+    observation_points: |
+      异常类型（GPF/AF vs PF）、客体页表内存原值对比以及 PTW 状态机有界退出。
+    classic_pitfall: |
+      先发原子写改 A/D 再检查二阶段权限，导致只读受保护客体页表被越权篡改。
+    violation_severity_hint: critical
+    best_layer: it
+    source_ref: RISC-V Svadu 与两阶段翻译交互约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；Svadu 场景 {scenario} 越权改写 PTE 或递归死锁（{actual}）。
+      请确认在 G 阶段写权限检查通过后才发 A/D 更新，或书面豁免 {id}。
+
+  - id: L-RVMMU-SVINVAL-ORD-01
+    pack: riscv-mmu
+    version: "0.1.0"
+    title: Svinval 分段失效/屏障序与 VMID/ASID 回卷一致性
+    applies_when:
+      - MMU 支持 `Svinval` 细粒度失效指令（`SFENCE.W.INVAL`/`SINVAL.VMA`/`HINVAL.*`/`SFENCE.INVAL.IR`）
+    statement: |
+      在执行 `SFENCE.W.INVAL -> SINVAL.VMA/HINVAL.* -> SFENCE.INVAL.IR` 序列完成最终屏障前，
+      后续访存不得提前观察到不一致的混合新旧翻译，屏障完成后所有匹配 ASID/VMID/VA 范围内的旧项必须彻底清除；
+      在 `VMID`/`ASID` 高频回收或回卷边界下不得遗留陈旧匹配项。
+    formal_hint: |
+      (sfence_inval_ir_done) |-> (!stale_matching_entry_in_tlb_or_pwc)
+    exceptions_and_waivers:
+      - 未实现 `Svinval` 的 MMU（标 NOT_APPLICABLE）
+    trigger_recipe: |
+      先填充多 ASID/VMID 与全局页翻译，改写内存页表后执行完整 `Svinval` 序列并穿插新访存与多轮 VMID 切换回卷，
+      验证无旧项复活且与常规 `SFENCE`/`HFENCE` 混用不丢失效。
+    observation_points: |
+      屏障完成前后重新走查情况、翻译输出 PA 与混用 `SFENCE`/`Svinval` 的失效完备性。
+    classic_pitfall: |
+      将 `SFENCE.INVAL.IR` 当 NOP 实现而未等待先前 `SINVAL`/`HINVAL` 完成即恢复执行。
+    violation_severity_hint: high
+    best_layer: it
+    source_ref: RISC-V Svinval 细粒度失效顺序约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；Svinval 序列 {scenario} 屏障失效不全或混用丢项（{actual}）。
+      请确认补齐发出-等待同步与全范围匹配，或书面豁免 {id}。
+
+  - id: L-RVMMU-STAGE-PBMT-PRIO-01
+    pack: riscv-mmu
+    version: "0.1.0"
+    title: 两阶段 PBMT 属性冲突按规范叠加且保留 PBMT=3 精确报故障
+    applies_when:
+      - 系统同时实现 H 扩展两阶段翻译与 `Svpbmt` 扩展
+    statement: |
+      当 VS-stage 与 G-stage 对同一地址给出不同 `PBMT` 属性（如一侧 `PMA` 可缓存、另一侧 `NC` 或 `IO`）时，
+      有效属性必须严格遵循规范合成规则（`PBMT!=0` 或更强序属性优先，严禁误退回可缓存）；
+      任意阶段叶 PTE 出现保留编码 `PBMT=3` 必须精确报对应阶段页错（VS 报 PF、G 报 GPF）。
+    formal_hint: |
+      (vs_pbmt == IO || g_pbmt == IO) |-> (eff_pbmt == IO);
+      (leaf_pbmt == 3) |-> stage_matched_page_fault
+    exceptions_and_waivers:
+      - 未同时启用 H 扩展与 `Svpbmt`（标 NOT_APPLICABLE）
+    trigger_recipe: |
+      穷举 `VS.PBMT × G.PBMT ∈ {0,1,2,3} × {0,1,2,3}` 共 16 种组合，
+      逐一校验最终有效内存属性、有序/缓存绕过行为以及 `PBMT=3` 触发的异常类型（PF vs GPF）。
+    observation_points: |
+      合成后的有效内存属性、异常 cause 与 `mtval2`/`htval`。
+    classic_pitfall: |
+      只保留 VS-stage `PBMT` 覆盖了 G-stage `IO`，或把 G-stage `PBMT=3` 误报成普通 PF。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V H 扩展与 Svpbmt 合成规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；PBMT 组合 (VS={vs}, G={g}) 合成或故障阶段错误（{actual}）。
+      请确认对齐 16 组合真值表与异常归因，或书面豁免 {id}。

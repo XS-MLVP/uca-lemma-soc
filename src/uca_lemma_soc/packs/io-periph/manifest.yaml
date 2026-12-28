@@ -1,0 +1,18 @@
+pack_id: io-periph
+version: "0.1.0"
+tier: 1
+kind: domain
+title: 系统定时器 / MMIO 译码 / 多总线路由与 DMA 约束引理
+description: Opt-in domain constraint lemmas for memory-mapped timers/comparators, unmapped-address error termination, mutually exclusive multi-bus address routing, and concurrent DMA burst completion.
+license: Apache-2.0
+tags:
+  - timer
+  - clint
+  - mmio
+  - dma
+  - routing
+  - xbar
+lemmas_file: lemmas.yaml
+auto_match_hints:
+  - '(?:^|[^A-Za-z])(?:mtime|mtimecmp|stimecmp|vstimecmp|clint|syscnt)(?:[^A-Za-z]|$)'
+  - '(?:^|[^A-Za-z])(?:dmac|dma|addrdecode|xbar|busrouter)(?:[^A-Za-z]|$)'

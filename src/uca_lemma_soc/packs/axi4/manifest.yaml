@@ -1,0 +1,21 @@
+pack_id: axi4
+version: "0.1.0"
+tier: 1
+kind: protocol
+title: AXI4 总线协议约束引理
+description: Opt-in protocol constraint lemmas distilled from general AMBA AXI4 public protocol concepts (original wording, no verbatim copyrighted text).
+license: Apache-2.0
+tags:
+  - axi
+  - axi4
+  - bus
+lemmas_file: lemmas.yaml
+auto_match_hints:
+  - (?:^|[^A-Za-z])axi4?(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])awvalid(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])arvalid(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])wstrb(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])awcache(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])arcache(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])bresp(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])rresp(?:[^A-Za-z]|$)

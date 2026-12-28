@@ -1,0 +1,15 @@
+pack_id: ras
+version: "0.1.0"
+tier: 1
+kind: protocol
+title: RAS / RERI 错误记录仲裁与路由约束引理（观察包）
+description: Opt-in minimal watchlist lemma pack for RAS/RERI error-record priority arbitration and routing consistency (expandable alongside official RERI specs; original wording, no verbatim spec copy).
+license: Apache-2.0
+tags:
+  - ras
+  - reri
+  - error-record
+  - ecc
+lemmas_file: lemmas.yaml
+auto_match_hints:
+  - '(?:^|[^A-Za-z])(?:reri|errrec|errbank|rasunit)(?:[^A-Za-z]|$)'

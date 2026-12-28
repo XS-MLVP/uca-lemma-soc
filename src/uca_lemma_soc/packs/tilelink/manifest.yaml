@@ -1,0 +1,24 @@
+pack_id: tilelink
+version: "0.1.0"
+tier: 1
+kind: protocol
+title: TileLink (TL-UL / TL-UH / TL-C) 协议约束引理
+description: Opt-in protocol constraint lemmas distilled from the public SiFive TileLink Specification (1.8.1 / 1.9.3) channel ordering and coherence invariants.
+license: Apache-2.0
+tags:
+  - tilelink
+  - tl-ul
+  - tl-uh
+  - tl-c
+  - coherence
+lemmas_file: lemmas.yaml
+auto_match_hints:
+  - (?:^|[^A-Za-z])tilelink(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])grantack(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])probeack(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])releaseack(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])a_opcode(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])d_opcode(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])b_opcode(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])c_opcode(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])tl_(?:in|out|a|b|c|d|e)(?:[^A-Za-z]|$)

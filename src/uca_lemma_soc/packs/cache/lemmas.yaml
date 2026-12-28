@@ -1,0 +1,1132 @@
+# Cache / Directory / Coherent Buffer Domain Constraint Lemmas (cache@0.1.0)
+# Architecture-agnostic: parameterized over N ways, k pipeline stages, and any replacement/coherence protocol.
+# Orthogonal to functional specs: do NOT stage into inputs/ and do NOT inflate basis: confirmed.
+
+lemmas:
+  # ==========================================================================
+  # A. 查找、标签与元数据完整性 (Lookup, Tag & Metadata Integrity)
+  # ==========================================================================
+
+  - id: L-CACHE-HIT-UNIQUE-01
+    pack: cache
+    version: "0.1.0"
+    title: 同组命中唯一且不得误命中无效行
+    applies_when:
+      - 组相联 Cache、Directory 或 TLB 存在按 set/tag 匹配多路并输出 hit 与 way 的查询通路
+    statement: |
+      任意状态为 INVALID 的路均不得产生有效命中；在合法唯一标签前提下，同一次查询中
+      同一 set 内至多有一路匹配（one-hot 或全 0）。若出现多路命中（异常/故障注入/非法重复），
+      不得静默按位 OR 混合多路数据或悄无声息选定其中一路而吞掉错误指示。
+    formal_hint: |
+      (lookup_valid) |-> ((hit_vec & invalid_mask) == 0 && $onehot0(hit_vec))
+    exceptions_and_waivers:
+      - 明确允许同 tag 多副本并定义了确定性去重/覆盖优先级的结构（须附独立架构规格）
+    trigger_recipe: |
+      1. 在同一 set 写入不同路：无效路携带待查 tag、有效路携带不同 tag，验证不误命中无效路；
+      2. 在合法配置下遍历所有路（0..N-1）逐路命中，确认命中掩码 popcount 恒为 1；
+      3. 若允许直接写阵列或注入重复 tag，观察多路同时匹配时的错误标志与输出编码。
+    observation_points: |
+      命中标志 hit、逐路命中掩码 hit_vec/wayOH、二进制路号 way、返回 tag/meta/data 以及多命中异常标志。
+    classic_pitfall: |
+      tag 比较器未门控 valid/state!=INVALID，导致复位后或失效后残留的 tag 产生幽灵命中；
+      或多路命中时直接用 OR 归约各路二进制路号与载荷，拼出完全不存在的混杂结果。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: Cache 组相联查找唯一性领域约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；set={set}，tag={tag}，invalid_mask={invalid_mask}，
+      实测 hit_vec={hit_vec}（hit={hit}，way={way}）。请确认补齐有效位门控/多命中保护，或书面豁免 {id}。
+
+  - id: L-CACHE-ADDR-PARTIAL-01
+    pack: cache
+    version: "0.1.0"
+    title: 全地址域参与匹配且部分写保持未选域不变
+    applies_when:
+      - 模块接收完整物理/虚拟地址（含高阶 tag/alias 位），或支持按路/按字节/按字段的部分写入
+    statement: |
+      tag 与 set/index 匹配不得截断有效高位 tag 或遗漏影响别名的地址位，防止不同地址发生
+      假命中/别名混淆；按路掩码、字节使能（byte-enable）或元数据子字段更新时，未被选中的
+      路、字节与相邻字段必须严格保持原有值不变。
+    formal_hint: |
+      (write_fire && !sel_mask[i]) |=> (entry_next[i] == entry_prev[i]);
+      (tag_a != tag_b && set_a == set_b) |-> !(lookup_b_hits_a)
+    exceptions_and_waivers:
+      - 架构明确声明忽略某些保留高位或由上游保证地址受限（须附地址位宽/映射契约）
+    trigger_recipe: |
+      1. 选取仅最低有效 tag 位、最高有效 tag 位或别名位不同（同 set）的两组地址分别写/查，确认不相互误命中；
+      2. 预先给全部路/全部字节/全部元数据字段填入可区分的非零哨兵模式，再执行单路、部分字节或单字段写，
+         逐路逐字节回读确认未选域逐位保持。
+    observation_points: |
+      高低位翻转地址的 hit/tag 结果，以及部分写前后各路/各字节/各元数据字段的完整回读对比。
+    classic_pitfall: |
+      高位 tag 切片宽度少 1 bit 造成半地址空间别名；字节写使能错位/端序反转；多路写使能未按路掩码隔离导致邻路被抹写。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: Cache 地址完整性与部分写隔离领域约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；地址/掩码 {target} 操作后出现假命中或未选域污染（{diff}）。
+      请确认修正位宽切片或写掩码隔离，或书面豁免 {id}。
+
+  - id: L-CACHE-REFILL-ERR-SUPPRESS-01
+    pack: cache
+    version: "0.1.0"
+    title: 带总线错误的重填不得静默写入并表现为干净命中
+    applies_when:
+      - Cache、ICache 或 DCache 接收带错误/拒绝/损坏指示（如 error/denied/corrupt/poison）的下级重填响应
+    statement: |
+      当重填响应携带不可恢复错误、拒绝或数据损坏标志时，模块不得在未保留错误状态的前提下
+      将对应 tag/data 以干净有效行写入阵列并使后续访问无异常命中。
+    formal_hint: |
+      (refill_resp_fire && refill_err) |=> (!(clean_valid_installed(refill_addr)))
+    exceptions_and_waivers:
+      - 规范明确定义错误标志随元数据持久化并在每次后续命中时必报异常（须实测二次访问仍报异常）
+    trigger_recipe: |
+      1. 触发一次 miss 并返回携带错误标志（逐类测试 denied/error/corrupt/poison）的重填响应；
+      2. 观察首次响应是否透传错误；
+      3. 再次访问同一地址（以及同组其他地址），确认未静默干净命中且未损坏相邻有效行。
+    observation_points: |
+      首次与二次访问的 hit、异常/错误输出标志，以及重填对 tag/meta/data 阵列的写使能。
+    classic_pitfall: |
+      错误标志仅透传给当前返回请求，未门控阵列写使能或未写入错误元数据，导致第二次取指/读直接干净命中。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: Cache 重填错误处理领域约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；带错误标志 {err_kind} 重填后二次访问出现 {actual}（异常丢失）。
+      请确认抑制错误行落盘或持久化错误态，或书面豁免 {id}。
+
+  - id: L-CACHE-ECC-DETECT-01
+    pack: cache
+    version: "0.1.0"
+    title: 校验/ECC 错误报告须门控有效选中行且不得漏报误报
+    applies_when:
+      - Cache/Directory/SRAM 阵列包含奇偶校验、ECC 或持久化错误位（tagErr/dataErr）检测与上报
+    statement: |
+      有效且被选中的缓存行存在校验/ECC 错误时，必须按契约上报错误标志（或完成纠错并维持数据正确），
+      且检错/停顿通路在 flush/CMO/snoop 交叉拍点须具备至少 1 拍完整停顿保护，不得被陈旧标志掩盖或无修复静默清零；
+      对永久性硬故障（stuck-at）须具备防后台巡检无限纠错死循环保护；
+      相反，处于 INVALID 或未被选中/被屏蔽的路即使存有任意旧内容或异常码，也不得在正常访问中误报命中错误。
+    formal_hint: |
+      (lookup_valid && hit_valid_way && way_has_err) |-> err_reported;
+      (way_is_invalid || !way_selected) |-> !way_causes_err_output
+    exceptions_and_waivers:
+      - 架构明确定义全路后台巡检/scrubbing 模式上报未选中行错误（须区分巡检与常规访问）
+    trigger_recipe: |
+      1. 正常写入后读回确认无误报；
+      2. 对有效命中路注入可控单/双比特错误（或置位错误元数据位），验证首次与重复访问均正确上报/纠正；
+      3. 在 miss 路径及全刷/flush-all 路径下检查无历史错误标记的新检出 tag ECC 错误是否仍上报；
+      4. 将含错槽位置为 INVALID 或访问同组其他无错有效路，确认不产生虚假错误上报。
+    observation_points: |
+      错误输出标志（tag/data/resp/snoop err）、纠错后读回数据以及 INVALID/未选路对照结果。
+    classic_pitfall: |
+      错误归约对全部 N 路直接 OR，导致 INVALID 路或未命中路触发误报；或仅在 miss 分配拍上报而漏掉后续命中/探测拍。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: Cache 校验与错误门控领域约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；场景 {scenario}（路状态 {state}）下错误标志实测 {actual}（期望 {expected}）。
+      请确认补齐有效/选中门控或错误保持逻辑，或书面豁免 {id}。
+
+  # ==========================================================================
+  # B. 分配、牺牲路与替换策略 (Allocation, Victim Selection & Replacement)
+  # ==========================================================================
+
+  - id: L-CACHE-INVALID-FIRST-01
+    pack: cache
+    version: "0.1.0"
+    title: 存在空闲 INVALID 路时不得驱逐有效/脏行
+    applies_when:
+      - 组相联 Cache 或 Directory 存在无效状态（INVALID/!valid）与可用路掩码（free/unlocked）概念
+      - 未声明刻意跳过空闲无效路的特殊策略（如固定路分区绑定）
+    statement: |
+      在任意拥有 N 路的 set 中，若分配时存在至少一路同时满足“状态为 INVALID 且未被锁定/在途占用”，
+      则选出的分配/牺牲路必须属于该“空闲且无效”集合，不得绕过它去驱逐任意有效路（尤其是脏行）。
+    formal_hint: |
+      (alloc_valid && !reject && |(invalid_mask & free_mask)) |-> (|(alloc_oh & invalid_mask & free_mask))
+    exceptions_and_waivers:
+      - 存在路锁定、分区配额或协议/配置明确允许牺牲有效行的策略（须附独立架构或配置证据）
+    trigger_recipe: |
+      对支持 N≥3 路的 set 构造组合：一个低索引路为 INVALID 且被占用/锁定（free=0）；
+      至少一个空闲路为 VALID（优先含 DIRTY，free=1）；一个更高索引路为 INVALID 且空闲（free=1）。
+      发起分配请求，确认最终选路落在“INVALID 且 free”集合内；另设全有效或仅单一无效路作为正反对照。
+    observation_points: |
+      分配输出 one-hot 掩码、选中路号及对应路的原有元数据（valid/state/dirty）。
+    classic_pitfall: |
+      先在全部 N 路中忽略 free 掩码选最低编号 INVALID 路，发现其被占用后直接回退到全部 free 路的
+      最低编号路（而非在 invalid & free 交集中重选），从而跳过高位空闲 INVALID 路误驱逐低位有效脏行。
+    violation_severity_hint: medium
+    best_layer: ut
+    source_ref: Cache 组相联分配领域约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；set={set}，invalid_mask={invalid_mask}，free_mask={free_mask}，
+      实选 way={way}（valid={valid}，dirty={dirty}）。请确认在 (invalid & free) 内优先选路，或书面豁免 {id}。
+
+  - id: L-CACHE-VICTIM-LOCK-01
+    pack: cache
+    version: "0.1.0"
+    title: 被锁定或在途占用的物理路不得被选为牺牲路
+    applies_when:
+      - 组相联 Cache/Directory 存在路锁定（way lock）、pinning、在途占用掩码或待释放保护
+    statement: |
+      即使目标 set 全部 N 路均为 VALID（不存在任何 INVALID 路），任意被标记为锁定、固定或在途占用
+      的物理路都不得被选为牺牲路或被新分配覆盖；当目标 set 的全部 N 路均不可用时，分配必须干净
+      阻塞、拒绝或返回重试，不得静默强占某一默认路。
+    formal_hint: |
+      (alloc_valid && !reject) |-> ((alloc_oh & busy_or_locked_mask) == 0);
+      (alloc_valid && (&busy_or_locked_mask)) |-> reject_or_stall
+    exceptions_and_waivers:
+      - 明确允许按超时/抢占策略强制驱逐特定低优先级锁定行（须附上游契约证据）
+    trigger_recipe: |
+      1. 填满目标 set 全部 N 路为 VALID（建议含脏行），逐次锁定替换策略原本最优先驱逐的 1..N-1 路，
+         发起分配验证选路始终避开全部被占路；
+      2. 锁定全部 N 路后再次发起分配，验证返回 reject/retry 或拉低 ready（不选出任何被占路覆写）；
+      3. 释放部分路后再次分配，验证能正确恢复并仅在已释放路内选择。
+    observation_points: |
+      锁定/占用掩码、分配接收 ready、重试/拒绝标志、选路 one-hot 掩码及被锁定路的原有 tag/meta/data。
+    classic_pitfall: |
+      只对 INVALID 优先路径应用了锁定掩码，而在全有效替换策略回退路径漏做 `& ~locked_mask`；
+      或全路均被锁定时回退默认路 0 照常拉高分配有效位。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: Cache 路锁定与占用保护领域约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；set={set}，busy_mask={busy_mask}，实测 alloc={alloc_oh}（reject={reject}）。
+      请确认补齐全有效回退路径的占用过滤与满占拒绝，或书面豁免 {id}。
+
+  - id: L-CACHE-RETRY-NO-OCC-01
+    pack: cache
+    version: "0.1.0"
+    title: 失败/取消/需重试的分配不得虚构在途占用或跨组污染
+    applies_when:
+      - 模块维护在途占用掩码或锁表，并在资源满占/冲突时返回 retry、reject 或取消分配
+    statement: |
+      若前序分配请求被判定 retry/reject 或被取消（未实际获得任何物理路），前递或回写路径不得将
+      其默认/退化路号（如全 0 编码出的默认路）并入当前或后续请求的占用掩码；且某 set 的在途占用
+      前递不得跨 set 污染其他组的可用路集合。
+    formal_hint: |
+      (prev_alloc_rejected || prev_set != curr_set) |-> !(occ_mask_includes(prev_default_way))
+    exceptions_and_waivers:
+      - 协议/文档明确声明采用保守全局阻塞且证明不会造成误全占或活锁（须附上游证明）
+    trigger_recipe: |
+      1. 将 set A 全部 N 路设为在途占用，发起分配 A1 使其触发 retry/reject 并记录其输出默认路号 d；
+      2. 在 A1 响应生效的相邻拍，分别做两组对照：
+         (a) 释放 set A 真实占用并立即向 set A 发起新分配 A2；
+         (b) 保持 set B 空闲并向 set B 发起新分配 B1（set B != set A）；
+      3. 检查 A2/B1 是否因 A1 的幽灵占用 d 而误判 retry/reject 或跳过空闲路 d。
+    observation_points: |
+      前序 retry/reject 标志与默认路号，以及紧随其后的同组/异组分配结果与占用状态。
+    classic_pitfall: |
+      在途占用前递直接把上一级流水输出的二进制路号并入掩码，漏掉 `!rejected` 与 `prev_set == curr_set`
+      门控，使全 0 选择向量解码出的默认路 0 变成跨拍、跨组的幽灵占用。
+    violation_severity_hint: medium
+    best_layer: ut
+    source_ref: Cache 在途占用前递领域约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；前序失败/异组请求 {prev} 污染 {curr} 导致路 {way} 幽灵占用或误重试。
+      请确认补齐 !rejected 与 set 匹配门控，或书面豁免 {id}。
+
+  - id: L-CACHE-CONC-WAY-MUTEX-01
+    pack: cache
+    version: "0.1.0"
+    title: 同组连续/并发在途分配不得冲突到同一物理路
+    applies_when:
+      - 模块支持流水化分配（接受与路提交/外部可见之间存在 k≥1 拍延迟）且多个在途事务可指向同一 set
+    statement: |
+      在任意相邻或并发危险窗口（间隔 1..k 拍，前序分配尚未写入外部在途表或主阵列）内，
+      若两笔指向同一 set 的不同分配请求均未被拒绝/重试，模块自身（或有书面证据的外部仲裁契约）
+      必须保证它们不会分配到同一物理路。
+    formal_hint: |
+      (alloc_a_fire && alloc_b_fire && set_a==set_b && 0 < dt(a,b) <= k && !rej_a && !rej_b) |-> (way_a != way_b)
+    exceptions_and_waivers:
+      - 上游仲裁器明确证明物理上禁止在危险窗口内连续发射同组分配（须引用上游 RTL/代码行号）
+    trigger_recipe: |
+      在无外部预先占用的前提下，针对流水深度 k，分别以间隔 d=1, 2, ..., k 拍向同一 set 发送两笔
+      不同事务 ID/tag 的分配请求，比较两笔响应的 reject/retry 与分配路号；并附异组对照确认非全局阻塞。
+    observation_points: |
+      各笔在途分配的事务 ID、接收拍/响应拍、reject/retry 标志及最终分配路号/one-hot 掩码。
+    classic_pitfall: |
+      占用前递仅覆盖最末级或已落库的外部在途表，遗漏处于中间流水级（尚未完成选路或写回表项）的在途请求。
+    violation_severity_hint: high
+    best_layer: formal
+    source_ref: Cache 流水分配互斥领域约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；间隔 {delta} 拍同组分配 ({tx_a}, {tx_b}) 均成功且返回同一物理路 {way}。
+      请确认补齐中间流水级在途保护，或附上游禁止同组连续发射的证据书面豁免 {id}。
+
+  - id: L-CACHE-REPL-UPDATE-GATE-01
+    pack: cache
+    version: "0.1.0"
+    title: 替换策略状态仅在有效命中/成功分配时更新且计数不回绕
+    applies_when:
+      - 模块维护任意替换策略状态（如 LRU/PLRU/SRRIP/DRRIP/RRPV/LFU/PSEL）
+    statement: |
+      被拒绝/retry、被取消或无效的查询不得污染替换策略状态与自适应选择器；反之，有效命中与成功分配
+      必须按策略契约触发替换状态更新（不得因门控过严漏更新）；替换策略中的老化或饱和计数器在达到上限/下限时
+      必须饱和保持，不得因位宽截断发生模回绕（尤其在锁定/回退选路打破常规不变量时）；
+      命中更新与老化扫描（aging sweep）并发时不得覆写刚命中行，PLRU 树更新不得饿死特定路，旁路（bypass）请求须与策略/dueling 元数据同步。
+    formal_hint: |
+      (rejected_or_killed_or_invalid) |=> $stable(repl_state);
+      (counter_update_up && prev == MAX) |=> (next == MAX)
+    exceptions_and_waivers:
+      - 规范明确声明采用周期性自由滚动或近似统计计数器且允许回绕（须附独立规格证据）
+    trigger_recipe: |
+      1. 先建立可区分的替换策略状态并记录当前预期 victim 顺序；
+      2. 注入 retry/reject、被取消请求、无效查询及强制 set/way 维护访问，确认后续 victim 序列未被污染；
+      3. 在存在锁定/回退选路打破常规优先级假设的条件下，连续多次分配/命中触发老化与饱和边界，
+         观察 victim 序列是否出现反常跳变或计数翻转。
+    observation_points: |
+      扰动前后连续分配得到的 victim 序列、策略选择器极值边界行为，以及失败/取消请求的更新抑制对照。
+    classic_pitfall: |
+      未对 retry/kill 门控策略写使能；或回退选中非极值优先级路后，无符号差值/老化增量发生位宽截断模回绕。
+    violation_severity_hint: medium
+    best_layer: ut
+    source_ref: Cache 替换策略更新领域约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；场景 {scenario} 下替换状态/victim 序列异常跳变为 {actual}。
+      请确认补齐更新门控或饱和算术，或书面豁免 {id}。
+
+  # ==========================================================================
+  # C. 写回、驱逐与数据不丢 (Writeback, Eviction & Data Persistence)
+  # ==========================================================================
+
+  - id: L-CACHE-DIRTY-WB-01
+    pack: cache
+    version: "0.1.0"
+    title: 脏行被驱逐、降级或冲刷前不得丢失最新数据与原地址
+    applies_when:
+      - 模块为写回（write-back）Cache、包含脏状态（dirty/modified）的缓存行或需释放脏行的 Directory
+    statement: |
+      当脏行因替换驱逐、一致性降级/失效或维护冲刷而离开阵列时，必须在其槽位被新行覆盖或置为无效前，
+      以该脏行自身原有的完整地址（原 tag + set，而非新触发请求的 tag）与最新数据发出写回/释放请求。
+      干净行（!dirty）不得无故产生伪造脏写回（除非协议明确允许）。
+    formal_hint: |
+      (evict_or_downgrade_dirty(old_addr, old_data)) |->
+        eventually(wb_fire(old_addr, old_data) before slot_overwritten(slot))
+    exceptions_and_waivers:
+      - 写通（write-through）策略或协议明确要求在更早阶段已完成下级更新且脏位不可达（须附契约证据）
+    trigger_recipe: |
+      1. 写入并标记目标行 DIRTY（填入可区分哨兵数据），再通过填满同组驱动一次新地址重填或冲刷将该脏行驱逐；
+      2. 核对写回通道发射的地址（是否使用旧 tag）与完整数据（是否等于最新写入值，而非旧内存值或新行数据）；
+      3. 同法驱逐干净行作对照，确认不误写回旧数据且不丢失随后新重填的数据。
+    observation_points: |
+      写回/释放请求 valid、地址（tag/set）、写回数据、脏掩码，以及阵列被覆写/读回时的内容。
+    classic_pitfall: |
+      写回请求误拼接新 miss 请求的 tag 而非被驱逐旧行的 tag；或写回队列满时仍允许新重填覆写槽位导致静默丢写；
+      或部分字节写后脏位未置位导致干净驱逐丢更新。
+    violation_severity_hint: critical
+    best_layer: ut
+    source_ref: Cache 写回持久性领域约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；驱逐脏行 {old_addr} 时写回丢失或地址/数据错乱（实测 {actual}，期望 {expected}）。
+      请确认修复脏位维护、写回地址拼接与覆写阻塞，或书面豁免 {id}。
+
+  - id: L-CACHE-WB-HAZARD-01
+    pack: cache
+    version: "0.1.0"
+    title: 写回/驱逐缓冲区中的在途脏数据不得被后续访存绕过
+    applies_when:
+      - 模块在主阵列之外设有 writeback buffer、eviction queue 或 victim buffer（行移出主阵列但尚未被下级接收）
+    statement: |
+      当某地址的最新修改仍滞留在写回/驱逐/victim 缓冲中（下游尚未确认完成）时，针对同一地址的
+      后续读、写、重填或探测请求必须维持一致性：要么直接命中/前递缓冲中的最新数据，要么先排空/阻塞
+      至写回完成，绝不得绕过缓冲直接从下级读回陈旧数据或让后续写回被更早的旧写回覆盖。
+    formal_hint: |
+      (in_wb_buf(addr) && req_fire(addr)) |-> (fwd_from_wb(addr) || stall_until_drained(addr))
+    exceptions_and_waivers:
+      - 上级/总线保证在缓冲未排空前物理上不会发出同地址请求（须附互连/父级协议证明）
+    trigger_recipe: |
+      1. 驱逐一条脏行并反压下级写回接收端，使该行滞留在写回/驱逐缓冲内；
+      2. 在反压保持期间，向同一地址发起读/重填（及 snoop 若支持）；
+      3. 释放写回反压后核对读/重填返回的数据与下级最终收到的写回顺序。
+    observation_points: |
+      缓冲在途期间的读/重填 ready/阻塞行为、返回数据、以及下级收到的写回地址/数据序列。
+    classic_pitfall: |
+      主阵列失效后立即允许同地址重填，但冲突比较器漏查写回缓冲（或仅查低级地址而漏比对缓冲尾项/正在弹出的项）。
+    violation_severity_hint: high
+    best_layer: formal
+    source_ref: Cache 写回缓冲冒险领域约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；地址 {addr} 仍滞留写回缓冲期间后续请求 {req} 绕过并读得陈旧值 {actual}。
+      请确认补齐缓冲地址冲突匹配与前递/阻塞，或书面豁免 {id}。
+
+  # ==========================================================================
+  # D. 流水冒险、前递与一致性序 (Hazards, Forwarding & Coherence Ordering)
+  # ==========================================================================
+
+  - id: L-CACHE-RW-FORWARD-01
+    pack: cache
+    version: "0.1.0"
+    title: 同地址/同槽读写冲突须呈现一致序且不得撕裂字段
+    applies_when:
+      - 模块支持独立读口与写口（或重填/元数据更新口）并发访问同一缓存阵列
+    statement: |
+      当写入/更新（tag、meta 或 data）与读取在同拍或写后可见延迟窗口内指向同一 `(set, way)` 或地址时，
+      读取必须呈现单一原子时间点上的状态（要么完整反映本次写入后的新值，要么完整反映写入前的旧值，
+      或通过反压阻塞冲突读），绝不得返回跨版本撕裂的组合（如新 tag 配旧 meta、新状态配旧 data）。
+    formal_hint: |
+      (rw_overlap(addr)) |-> (obs_state == pre_write || obs_state == post_write || read_stalled)
+    exceptions_and_waivers:
+      - 接口契约明确声明同拍同址读写为未定义行为且由外部严格禁止（须附上游证明）
+    trigger_recipe: |
+      先在目标槽写入可区分的旧状态（旧 tag/meta/data），然后分别在写同拍、写后 1 拍、写后 2 拍发起
+      同槽读取（并伴随新值字段全异于旧值），逐项检查返回字段是否自洽且无撕裂组合。
+    observation_points: |
+      读口 ready/阻塞状态，以及读响应中 tag、state、dirty、data 各字段是否同属旧版本或同属新版本。
+    classic_pitfall: |
+      tag 与 meta 分属不同阵列/延迟级，前递仅覆盖其中一路导致组合读出“新 tag + 旧 INVALID”或“新有效态 + 旧数据”。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: Cache 读写冒险与原子可见性领域约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；读写冲突偏移 {offset} 拍下返回撕裂状态（{actual}），非纯旧值或纯新值。
+      请确认对齐前递/阻塞覆盖全部字段，或书面豁免 {id}。
+
+  - id: L-CACHE-REFILL-ORDER-01
+    pack: cache
+    version: "0.1.0"
+    title: 多拍重填与在途合并期间不得暴露半成品数据或重复填充
+    applies_when:
+      - 模块支持多拍突发重填（burst/critical-word-first）、hit-under-miss、miss-under-miss 或 MSHR 二次合并
+    statement: |
+      多拍重填尚未收齐所需 beat 时，不得提前将未写入 beat 当作有效行对外返回；同一地址的并发未命中
+      若支持合并，须校验权限升级兼容性（如共享→独占），并在填充数据已到达后禁止继续合并新请求，
+      共享在途状态而不发出重复下级请求，且重填完成后所有合并/挂起请求均须获得一致的最新数据，
+      不得饿死、死锁或因唤醒重排丢失更新。
+    formal_hint: |
+      (beat_incomplete(line)) |-> !exposed_as_full_valid(line);
+      (dup_miss_same_addr && merge_supported) |-> (downstream_req_count == 1)
+    exceptions_and_waivers:
+      - 明确采用逐 beat valid 指示并允许早转发已到达 beat（须验证未到 beat 保持未就绪）
+    trigger_recipe: |
+      1. 分多拍（故意插入气泡/乱序若支持）返回重填 beat，在中间态探测同地址读，确认未提前暴露未到 beat；
+      2. 对同一未命中地址背靠背发起两笔读/写（或一读一写），核对下级填充请求数、挂起唤醒完整性及最终返回数据；
+      3. 另测不同地址 miss-under-miss 对照确认未退化为串行死锁。
+    observation_points: |
+      下级填充请求计数与地址、各 beat 到齐前后读响应 valid/data、以及全部挂起请求完成情况。
+    classic_pitfall: |
+      收到首 beat 就提前拉高 line valid 标志；或二次合并在重填完成前最后 1 拍进入时漏唤醒而永久挂死。
+    violation_severity_hint: high
+    best_layer: formal
+    source_ref: Cache 多拍重填与 MSHR 合并领域约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；多拍/合并场景 {scenario} 出现半成品暴露/重复填充/漏唤醒（{actual}）。
+      请确认补齐收齐门控或合并竞争保护，或书面豁免 {id}。
+
+  - id: L-CACHE-SNOOP-COH-01
+    pack: cache
+    version: "0.1.0"
+    title: 探测/失效请求不得遗漏在途项或破坏权限降级契约
+    applies_when:
+      - 一致性 Cache 或 Directory 接收来自上游/互连的 snoop、probe 或 invalidate 请求
+    statement: |
+      探测/失效请求必须一致地覆盖已落盘主阵列、在途重填/MSHR 以及写回缓冲中的匹配行，不得因行
+      正处于迁移窗口而漏探返回假 miss；权限降级或失效必须原子生效，且命中脏行并被要求回传数据时
+      必须提供最新数据与准确权限响应，并在探测失效后同步释放对应升级路上的陈旧占用锁，同时不误伤同组其他地址。
+    formal_hint: |
+      (snoop_fire(addr) && (in_array(addr) || in_inflight(addr))) |-> snoop_observes_current_perm_and_data
+    exceptions_and_waivers:
+      - 协议明确允许通过重试/NACK 将冲突探测推迟至事务完成（须验证不会无限活锁）
+    trigger_recipe: |
+      分别在以下三个窗口注入同地址 snoop/probe（覆盖 downgrade 与 invalidate）：
+      1. 目标行已稳态驻留主阵列（分别测 clean/dirty）；
+      2. 目标行正处于重填在途（请求已发下游、数据未返/刚返）；
+      3. 目标行刚被驱逐进写回缓冲。
+      核对每次探测响应的权限/数据以及探测完成后再次本地访问时的权限与数据状态。
+    observation_points: |
+      探测响应命中/权限/脏数据标志，以及探测完成后本地再次读取时的命中与权限状态。
+    classic_pitfall: |
+      snoop 只查主阵列 tag 而漏查 MSHR/写回缓冲，或重填返回拍未重新核对在途 snoop 标记导致失效后的旧行又被写回为有效。
+    violation_severity_hint: high
+    best_layer: formal
+    source_ref: Cache 一致性探测领域约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；在窗口 {window} 探测地址 {addr} 出现漏探/权限错乱/旧脏值（{actual}）。
+      请确认补齐在途探测覆盖与权限降级原子性，或书面豁免 {id}。
+
+  - id: L-CACHE-CMO-BOUNDARY-01
+    pack: cache
+    version: "0.1.0"
+    title: 缓存维护操作须精准作用于目标域且不产生伪命中副作用
+    applies_when:
+      - 模块支持按地址、按 set/way 或全量的维护操作（CMO/flush/clean/invalidate/fence）
+    statement: |
+      维护操作必须完整作用于声明目标域内的匹配行（包含脏行按要求写回、失效行正确标 invalid），
+      不得漏项或误伤作用域外缓存行；通过 set/way 强制选中的维护访问不得冒充真实 tag 命中去触发
+      仅属于真实命中的副作用（如命中计数、替换策略 hit 更新或命中元数据旁路输出）。
+    formal_hint: |
+      (cmo_way_forced && !tag_match) |-> (!spurious_hit_side_effect);
+      (cmo_done && in_scope(line)) |-> post_cmo_invariant(line)
+    exceptions_and_waivers:
+      - 协议/文档明确要求强制维护操作同时更新替换策略或旁路输出（须附独立规格证据）
+    trigger_recipe: |
+      1. 在目标域内外同时预置 clean/dirty/invalid 行；
+      2. 分别执行单行、单 set/way 与全量维护操作（若支持），核对域内脏行写回与失效结果及域外行完整性；
+      3. 用 tag 不匹配的强制 set/way 访问检查是否错误触发 hit-only 副作用或错误上报。
+    observation_points: |
+      维护完成响应、脏行写回序列、域内外回读状态，以及仅真实命中才应置位的旁路/统计/替换更新信号。
+    classic_pitfall: |
+      CMO 强制将 hit=1 后，下游 `meta_on_hit`、替换更新或命中错误标志直接复用该强制 `hit` 信号而漏掉 `!cmo_forced` 门控。
+    violation_severity_hint: medium
+    best_layer: ut
+    source_ref: Cache 维护操作边界领域约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；维护操作 {op}（域 {scope}）导致漏生效/越界误伤/伪命中副作用（{actual}）。
+      请确认补齐作用域检查与强制命中副作用门控，或书面豁免 {id}。
+
+  - id: L-CACHE-SET-BANK-CONFLICT-01
+    pack: cache
+    version: "0.1.0"
+    title: 多体/分 bank 阵列冲突仲裁不得漏阻塞或丢失读写请求
+    applies_when:
+      - 模块按 set 低位或哈希将 SRAM 拆分为多个独立 bank，并允许跨 bank 并发读写
+    statement: |
+      当读请求与写/重填/替换状态更新同拍命中同一物理 bank 且底层存储不支持真双端口并发时，
+      仲裁必须拉低冲突口 ready 或延后其中一方，绝不得同拍撞击单端口阵列造成读写损坏；
+      冲突解除后被阻塞请求须被正确接受且仅执行一次，异 bank 无冲突请求应不受误丢弃。
+    formal_hint: |
+      (same_bank(req_r, req_w) && single_port_bank) |-> !(req_r_fire && req_w_fire)
+    exceptions_and_waivers:
+      - 底层采用真双端口/多端口 SRAM 或内建冲突转发矩阵且实测数据正确（须附阵列类型证据）
+    trigger_recipe: |
+      1. 构造同 bank 读+写（含 tag/meta/repl 各类写口）同拍发起，拉低/观测冲突口 ready，并在冲突解除后验证读回值正确且无丢无重；
+      2. 构造异 bank 读+写同拍发起，验证并行完成且各自读写数据无串扰；
+      3. 在多拍连续同 bank 写反压下确认读请求载荷稳定不丢。
+    observation_points: |
+      冲突与非冲突 bank 组合下的各口 ready/fire、读响应次数与载荷，以及写后回读数据完整性。
+    classic_pitfall: |
+      仅检查了主写口 bank 冲突而漏掉替换策略写口或延迟写回口同 bank 碰撞；或 `set` 哈希位取错导致部分同体组合未阻塞。
+    violation_severity_hint: medium
+    best_layer: ut
+    source_ref: Cache 分体阵列冲突仲裁领域约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；同/异 bank 组合 {pair} 下出现漏阻塞/撞口损坏或请求丢失（{actual}）。
+      请确认补齐全部写源的 bank 冲突检测，或书面豁免 {id}。
+
+  # ==========================================================================
+  # E. 复位、初始化与阵列卫生 (Reset, Init Sweep & Array Hygiene)
+  # ==========================================================================
+
+  - id: L-CACHE-ARRAY-INIT-01
+    pack: cache
+    version: "0.1.0"
+    title: 阵列清零/初始化扫描窗口内不得暴露未初始化行
+    applies_when:
+      - Cache/Directory 依赖复位清零 valid/state 位，或复位后需多拍内部扫描清零元数据/替换状态阵列
+    statement: |
+      若数据/tag 阵列不接硬件复位而由元数据有效位或复位后多拍清零 FSM 保护，则在保护未就绪前，
+      模块必须阻塞外部功能访问（如拉低 ready/拉高 busy）或确保所有查询均视未初始化行作 INVALID；
+      扫描清零完成后，首次访问不得产生假命中、伪造脏写回或来自垃圾阵列的虚假 ECC 错误。
+    formal_hint: |
+      (init_sweep_active) |-> (!functional_req_fire || !false_hit_or_wb);
+      (init_done && !any_written) |-> (!lookup_hit && !spurious_dirty_wb)
+    exceptions_and_waivers:
+      - 明确要求上游固件/控制器在使能访问前显式刷遍全 set（须附启动流程契约证据）
+    trigger_recipe: |
+      1. 在阵列已填满有效脏行后施加最小声明宽度 reset（不跳过初始化过程）；
+      2. 在释放 reset 后第 1 拍、扫描中段及扫描结束首拍分别尝试查询先前写过的地址与发起分配；
+      3. 验证扫描期内访问被正确阻塞或返回 miss，且完成后无旧行假命中与虚假写回。
+    observation_points: |
+      扫描窗口内各拍的 ready/busy/hit/resp/wb/err 输出，以及扫毕后首次访问先前脏行地址的结果。
+    classic_pitfall: |
+      在仿真中因默认全 0 掩盖未初始化问题，或测试总先等固定长延时再发请求；若先写满脏行再复位、
+      立即在扫描期内发访问，即可暴露门控缺失或清零范围漏掉末 set。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: Cache 阵列复位与清零窗口领域约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；复位后第 {offset} 拍访问旧址 {addr} 观测到 {actual}（假命中/伪写回/未阻塞）。
+      请确认补齐初始化扫描门控与完整范围，或书面豁免 {id}。
+
+  # ==========================================================================
+  # F. MSHR 生命周期、仲裁、预留与跨期一致性 (Historical L2/Cache Defect Classes)
+  # ==========================================================================
+
+  - id: L-CACHE-MSHR-ERR-STICKY-01
+    pack: cache
+    version: "0.1.0"
+    title: 并发或嵌套事件更新时错误/损坏标志须粘滞累积不得被覆盖
+    applies_when:
+      - MSHR 或在途事务槽可接收来自多通道或嵌套事件的并发更新（数据返回、探测、写回、错误响应）
+    statement: |
+      同一拍或跨任务边界的多个事件（例如主数据响应携带 error/corrupt 与嵌套写回、无错控制响应同拍到达）
+      同时更新同一在途事务槽的错误、损坏或重填结果标志时，错误指示必须单调粘滞累积（OR 语义），
+      绝不得因 HDL 顺序赋值（last-connect-wins）被后续无错事件静默覆盖或丢失。
+    formal_hint: |
+      (mshr_err_prev || any_event_err_now) |=> (mshr_err_next)
+    exceptions_and_waivers:
+      - 仅当该槽被显式重新分配给全新事务（且旧事务已结清）时允许清零错误标志
+    trigger_recipe: |
+      1. 让目标 MSHR 处于等待响应态，在同拍同时注入携带 error/corrupt 的响应与无错的嵌套控制/写回/另一通道响应；
+      2. 反转两个事件先后次序与跨拍边界（任务交接沿）各测一次；
+      3. 核对最终对外交付响应、写回任务与错误上报单元是否仍保留错误标志。
+    observation_points: |
+      对外响应 error/corrupt/respErr、传往下游/写回任务的错误位，以及错误上报事件计数。
+    classic_pitfall: |
+      多个并行 `when` 块分别写 `err := ev_err` 而未做 OR 累积，导致代码中排在后面的无错事件静默覆写前面已置位的错误。
+    violation_severity_hint: critical
+    best_layer: ut
+    source_ref: 非阻塞 Cache/MSHR 并发更新经验
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；并发/跨界事件 {events} 后错误标志丢失（实测 {actual}）。
+      请确认改为粘滞 OR 累积并在任务边界透传错误，或书面豁免 {id}。
+
+  - id: L-CACHE-MSHR-LIFECYCLE-01
+    pack: cache
+    version: "0.1.0"
+    title: 拒绝、错误或嵌套探测后在途事务槽不得泄漏或永久等待
+    applies_when:
+      - 模块维护有限数量的 MSHR/事务表，并使用等待位图（wait-mask）跟踪下游/阵列/探测响应
+    statement: |
+      任何已分配的在途事务槽在遭遇权限拒绝、错误响应、嵌套失效探测、未映射区域写回或重试取消后，
+      必须在有限拍内完成状态推进并释放槽位，绝不得残留等待一个永远不会到达的内部/外部事件
+      而造成事务槽永久泄漏、重复 re-issue 或后续请求死锁。
+    formal_hint: |
+      (mshr_alloc && terminal_abort_or_nested_inv) |-> eventually(mshr_free && !stuck_wait_bit)
+    exceptions_and_waivers:
+      - 下级总线故障本身永不返回响应且协议定义需由系统超时处理（须注明外部边界）
+    trigger_recipe: |
+      1. 分配 MSHR 等待权限/重填/替换响应；
+      2. 分别注入：权限拒绝/错误响应、等待期间到达同址失效探测、重试后重发、以及无响应异常边界；
+      3. 观测足够超时窗口后确认 MSHR 已释放且后续同址与异址请求均可正常分配完成（重复填满 MSHR 验证无泄漏）。
+    observation_points: |
+      在途槽占用/可用状态、阻塞/反压 ready、重复发起次数以及后续 N+1 笔新请求的完成情况。
+    classic_pitfall: |
+      错误或被拒分支清除了主请求标志却漏清 `wait_repl` / `wait_resp` 位，或未考虑嵌套失效抢先移走槽位，导致槽永久卡死。
+    violation_severity_hint: critical
+    best_layer: formal
+    source_ref: 非阻塞 Cache/MSHR 生命周期经验
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；异常/嵌套场景 {scenario} 后事务槽泄漏/卡死（观察到 {actual}）。
+      请确认补齐终止/嵌套路径的等待位清理与释放，或书面豁免 {id}。
+
+  - id: L-CACHE-STALE-MASK-REUSE-01
+    pack: cache
+    version: "0.1.0"
+    title: 分配掩码与阶段标签不得被非同类请求或新周期复用
+    applies_when:
+      - 模块维护仅在特定请求或学习/统计阶段刷新的掩码、配置或响应寄存器
+    statement: |
+      仅在分配类事务上更新的选择掩码/约束寄存器，不得在后续非分配查询（如普通 miss 或回退路径）中被无条件复用；
+      带阶段/代际（epoch/phase）语义的探测或学习响应跨周期边界晚到时，不得混入新阶段状态造成决策漂移。
+    formal_hint: |
+      (non_alloc_lookup) |-> !depends_on_stale_alloc_mask;
+      (resp_epoch != curr_epoch) |-> !updates_curr_epoch_state
+    exceptions_and_waivers:
+      - 架构明确声明该非分配输出无效且消费端忽略（须附上游消费端 ignored 证据）
+    trigger_recipe: |
+      1. 用带占用/受限掩码的分配事务把内部掩码写为非全开状态，下一拍紧跟发起不同 set 的非分配 miss 验证输出路/掩码未被污染；
+      2. 若模块存在分阶段学习/统计更新，在旧阶段末发请求并让响应跨边界落入新阶段，确认新阶段决策未被旧响应污染。
+    observation_points: |
+      非分配 miss 的选路/掩码输出，以及跨阶段边界晚到响应前后的决策状态对照。
+    classic_pitfall: |
+      `mask_reg` 只在 `alloc_valid` 时更新，但出口选路对所有 miss 均引用该寄存器；或异步学习响应未附代际编号。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: Cache 状态与阶段隔离经验
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；前序事务/阶段 {prev} 的陈旧状态污染了 {curr}（实测 {actual}）。
+      请确认补齐消费门控或阶段代际标签，或书面豁免 {id}。
+
+  - id: L-CACHE-ARB-SIDEBAND-01
+    pack: cache
+    version: "0.1.0"
+    title: 多源仲裁的所有伴随控制与属性字段须严格跟随赢家
+    applies_when:
+      - 模块对多个输入通道（如 A/B/C/MSHR/维护口）进行仲裁并合并输出到同一执行流水或阵列读口
+    statement: |
+      当非默认/低优先级通道赢得仲裁时，输出端的所有伴随控制字段（模式位、维护标志、指定路号、
+      事务属性、来源 ID、内存属性、独立通道选通与错误抑制标志等）必须一并切换为赢家通道对应值，不得部分字段仍硬连在某一固定通道上。
+    formal_hint: |
+      (winner == src_i) |-> (out_ctrl == src_i_ctrl && out_sideband == src_i_sideband)
+    exceptions_and_waivers:
+      - 明确声明某伴随字段仅对单一通道有效且其他赢家期间被下游完全忽略（须附下游门控证据）
+    trigger_recipe: |
+      给默认/高优先级通道 A 放置全异于通道 B/C/MSHR 的哨兵控制字段（如强制维护标志、特定路号、特殊属性），
+      逐一让每个非 A 通道赢得仲裁并检查下游接收到的全部伴随控制字段。
+    observation_points: |
+      仲裁赢家标识、输出主载荷以及每一项伴随控制/维护/属性/ID 字段。
+    classic_pitfall: |
+      主请求 `addr`/`set`/`tag` 接进了多路 mux，但少数低频控制位（如维护标志或指定路号）被漏进 mux 而固定取了 `src_A`。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: 多通道 Cache 仲裁经验
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；赢家为通道 {winner} 时伴随字段 {fields} 串用了通道 {leaked_src} 的值。
+      请确认将全部伴随字段纳入同一仲裁选择，或书面豁免 {id}。
+
+  - id: L-CACHE-RESERVE-MULTI-01
+    pack: cache
+    version: "0.1.0"
+    title: 共享返回/事件队列预留须计入全部并发源且满时不得静默丢弃
+    applies_when:
+      - 模块用有限深度响应缓冲、发布队列或错误报告队列承接多个子源（含多 Slice 或控制/数据/维护混合源）
+    statement: |
+      响应/发布/错误队列的容量预留与反压必须计入所有可能写入该队列的源类别（包括维护应答、释放应答、
+      探测应答及并发错误事件）；多源同拍上报或队列满边界时必须反压/仲裁保留重发，绝不得静默丢弃已承诺事件或应答。
+    formal_hint: |
+      (total_reserved_all_sources <= Q_DEPTH) && (multi_src_err_cnt == recorded_err_cnt)
+    exceptions_and_waivers:
+      - 规格明确定义某低优先级统计/错误事件在满时可饱和丢弃并置溢出标志（须验证溢出标志置位）
+    trigger_recipe: |
+      1. 填满共享返回队列至 DEPTH-1/DEPTH，同时混发主数据响应、维护应答与释放应答，检查无一丢失；
+      2. 若存在多子模块并发上报 ECC/错误，同拍注入 ≥2 路错误并连续打满上报队列，核对总计数与溢出/反压信号。
+    observation_points: |
+      队列深度/占用、各源接收 ready、最终交付的各类应答总数，以及并发错误上报计数/溢出位。
+    classic_pitfall: |
+      容量预留只统计了数据响应而漏算维护/释放应答，满 16 项时直接覆盖丢弃应答；或多 Slice 同拍 ECC 仅取优先一路且不保留其余。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: Cache 共享队列容量守恒经验
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；多源/满边界场景 {scenario} 下丢失 {lost} 个事件/应答。
+      请确认将全部源纳入预留与反压，或书面豁免 {id}。
+
+  - id: L-CACHE-ALIAS-INCL-01
+    pack: cache
+    version: "0.1.0"
+    title: 别名位冲突与包含性副本状态须先同步再替换或授权
+    applies_when:
+      - 模块维护上层缓存副本记录（clients/sharers/inclusion）或硬件管理虚实地址别名位（alias）
+    statement: |
+      当请求携带的别名属性与目录记录冲突，或被替换/降级的行仍在上层缓存持有有效/脏副本时，
+      模块必须先发出探测/失效并收齐应答后才完成授权或槽位覆写；目录状态与上层持有状态不得出现长期失步。
+    formal_hint: |
+      (alias_conflict || evict_included_line) |-> (probe_done_before_grant_or_overwrite)
+    exceptions_and_waivers:
+      - 非包含性（non-inclusive/exclusive）缓存且协议允许目录项静默丢弃而不影响上层一致性（须附协议契约）
+    trigger_recipe: |
+      1. 在目标行已由上层持有（分别测 clean/dirty 与不同别名位）时，发起冲突别名请求与驱逐替换；
+      2. 检查是否先完成探测/写回再更新目录与授权新请求；在探测等待窗口注入并发同址请求验证无失步。
+    observation_points: |
+      探测请求发射与应答收集时序、目录 clients/alias 元数据更新拍点、以及新授权响应拍点。
+    classic_pitfall: |
+      在“重填后再选牺牲路”或并发探测优化中漏同步目录副本位，导致旧别名副本仍存活并产生双副本写冲突。
+    violation_severity_hint: high
+    best_layer: it
+    source_ref: 包含性与别名一致性领域约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；别名/包含冲突 {scenario} 未完成同步即 {actual}。
+      请确认补齐探测等待与目录同步，或书面豁免 {id}。
+
+  - id: L-CACHE-ATTR-PRESERVE-01
+    pack: cache
+    version: "0.1.0"
+    title: 内存属性与错误类型在桥接/缓存路径中不得被降级或误归类
+    applies_when:
+      - 模块在缓存、MMIO 桥接或错误处理单元间传递内存属性（Device/NC/IO/Cacheable）或细分错误码
+    statement: |
+      事务穿过缓存/非缓存桥接与错误适配器时，严格有序或非缓冲属性（如 Device/IO/Non-Cacheable）
+      不得被降级为可缓冲/可修改普通内存；不同来源的错误类型（如不可纠正数据错 vs 协议拒绝 vs 写响应错）
+      不得被错误映射或归入不可达记录槽。
+    formal_hint: |
+      (is_device_or_io(req)) |-> (downstream_strict_attr(req));
+      (err_src_a != err_src_b) |-> (err_record(err_src_a) != err_record(err_src_b) || documented_merge)
+    exceptions_and_waivers:
+      - 系统规范明确定义合并映射表且有独立规范文件佐证（须引用规范表格条款）
+    trigger_recipe: |
+      1. 逐一覆盖内存属性组合（尤其 PMA=内存但页表 PBMT=IO/NC、Device 读写）核对下游属性与排序约束；
+      2. 逐一注入各类下游/阵列错误码，核对错误分类编码与记录槽是否按预期区分且全部可达。
+    observation_points: |
+      下游总线属性输出（cacheable/modifiable/bufferable/order）及错误上报单元记录类型/源编码。
+    classic_pitfall: |
+      仅依据单一来源属性（如 PMA）而忽略覆盖属性（如 PBMT），把 IO 请求降级成普通可缓冲写；或错误码映射错位使部分错误类型永远不可达。
+    violation_severity_hint: high
+    best_layer: it
+    source_ref: 缓存/桥接属性与错误归因经验
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；属性/错误输入 {inp} 被降级或误归类为 {actual}（期望 {expected}）。
+      请确认对齐属性合并优先级与错误编码表，或书面豁免 {id}。
+
+  - id: L-CACHE-LIVENESS-01
+    pack: cache
+    version: "0.1.0"
+    title: 重试、探测与多通道固定优先级仲裁不得引发活锁或永久饿死
+    applies_when:
+      - 模块包含请求缓冲重试、轮转/固定优先级仲裁或同址探测与写回竞争
+    statement: |
+      在持续合法并发负载（高优先级通道持续有请求、重复同址探测、或部分条目触发取消/重试）下，
+      已接受的合法请求与写回必须在有限窗口内取得服务推进，不得因取消操作误推进轮转指针或无界固定优先级而永久饿死/活锁。
+    formal_hint: |
+      (accepted_req && continuous_fair_env) |-> eventually(served(req))
+    exceptions_and_waivers:
+      - 明确为实时抢占且有上游保证高优先级突发有界（须注明最大突发界限与测试条件）
+    trigger_recipe: |
+      1. 持续打满高优先级请求或低编号槽位，同时在低优先级/高编号槽位注入合法请求，观察有界拍数内是否获授；
+      2. 构造持续同址探测与写回竞争、以及周期性取消触发重试，观察需求请求与写回是否均能向前推进。
+    observation_points: |
+      低优先级/高编号请求与写回的最大等待拍数、重试次数增长趋势、以及轮转指针推进轨迹。
+    classic_pitfall: |
+      取消信号误推进 round-robin 指针使队列在特定节拍与新请求共振活锁；或纯固定优先级在连续背压下永久压制已接受写事务。
+    violation_severity_hint: medium
+    best_layer: formal
+    source_ref: Cache 仲裁公平性与活性经验
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；持续负载 {scenario} 下请求 {req} 等待 {cycles} 拍仍未推进。
+      请确认引入老化/公平仲裁或修复取消指针副作用，或书面豁免 {id}。
+
+  - id: L-CACHE-CTX-FLUSH-01
+    pack: cache
+    version: "0.1.0"
+    title: 携带虚拟/翻译结果的预取与缓冲在上下文切换时须失效或隔离
+    applies_when:
+      - 预取器或辅助缓存队列跨拍保存未带特权/ASID 标签的虚拟地址（VA）或旧翻译上下文下的物理地址（PA）
+    statement: |
+      若预取队列或辅助缓冲未按特权级/ASID/VMID/翻译模式逐项打标签，则在特权级切换、页表/PMP 变更、
+      重定向（含仅携带重定向而无硬 kill 的路径）或地址空间刷新（flush/SFENCE）发生时，
+      必须及时清空或阻断旧条目重翻译与发请求，防止用高特权权限重翻译低特权遗留地址或跨越 PMP 变更命中旧 PA。
+    formal_hint: |
+      (ctx_switch_or_sfence && !entry_tagged_with_ctx) |=> (!retranslate_old_entry)
+    exceptions_and_waivers:
+      - 队列每项已携带完整上下文标签并在重翻译/发射时严格比对且带权限检查（须实测跨上下文不泄漏）
+    trigger_recipe: |
+      1. 在低特权级/旧上下文下填满预取队列或训练过滤表（含尚未发起翻译的条目）；
+      2. 切换到高特权级或变更翻译/PMP 配置并执行刷新；
+      3. 观察旧条目是否被清空或按原上下文受限，确认不以新特权发起旧 VA 翻译或跨上下文命中旧 PA。
+    observation_points: |
+      切换后发射的翻译/预取请求地址与特权标签，以及刷新前后预取请求计数与地址来源。
+    classic_pitfall: |
+      队列只保存裸 VA 且未在特权切换/SFENCE 时清空，切换至更高特权后旧条目沿用当前特权去查页表造成越权访问。
+    violation_severity_hint: high
+    best_layer: it
+    source_ref: 预取与翻译上下文隔离经验
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；上下文切换 {ctx_change} 后仍按新上下文发射旧条目 {addr}。
+      请确认补充上下文标签或切换时失效清空，或书面豁免 {id}。
+
+  # ==========================================================================
+  # G. 预取隔离、阵列背靠背、分片映射与在途复位 (Prefetch, Storage & Mid-Tx Reset)
+  # ==========================================================================
+
+  - id: L-CACHE-PF-SIDE-01
+    pack: cache
+    version: "0.1.0"
+    title: 预取提示不得触发异常、阻塞需求或违背权限与关闭门控
+    applies_when:
+      - 缓存或预取器处理软/硬件预取（prefetch）请求或使能控制（enable/agt_en/threshold）
+    statement: |
+      预取请求属于推测性提示：不得触发可见架构异常、不得在权限/PMA 禁止域越权发射不可缓存读、
+      不得在预取使能关闭时继续发出预取或静默吞掉需求请求；需求流量持续存在时不得因预取饿死或污染核心状态。
+    formal_hint: |
+      (!pf_enable) |-> (!pf_req_out);
+      (pf_req) |-> (!raises_arch_exception)
+    exceptions_and_waivers:
+      - 明确标为“绑定需求事务”的强制预取（须附独立架构规格区分提示与需求）
+    trigger_recipe: |
+      1. 拉低 `enable`/`agt_en` 后持续注入训练/触发请求，验证无预取发出且需求请求不被吞没；
+      2. 在阈值极性边界（恰好等于阈值 ±1）验证触发行为符合声明方向；
+      3. 对无权限/IO/未映射地址发起预取，确认无越权访存且无异常上报。
+    observation_points: |
+      关闭态与阈值边界下的预取输出 valid、需求请求通过率，以及异常/权限阻断信号。
+    classic_pitfall: |
+      阈值比较方向写反（`>` vs `<`）；或 `enable=0` 时仅停掉发射口却仍消耗/丢弃上游输入或漏门控下级 L2 预取通道。
+    violation_severity_hint: medium
+    best_layer: ut
+    source_ref: Cache 预取控制与安全领域约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；预取场景 {scenario} 违背关闭门控/阈值极性或异常隔离（{actual}）。
+      请确认修复使能与权限门控，或书面豁免 {id}。
+
+  - id: L-CACHE-SET-IDX-HASH-01
+    pack: cache
+    version: "0.1.0"
+    title: 全 set 边界与多 Slice/地址哈希映射不得重叠或漏覆盖
+    applies_when:
+      - 模块按 set 索引访问阵列，或经哈希/切片映射分散至多 Slice / 多子阵列
+    statement: |
+      最小/最大 set（0 与 MAX_SET）及中间翻转位 set 之间必须相互独立，写入任一 set 不得因索引截断
+      或位错位串扰其他 set；多子阵列/多 Slice 映射（含非 2 的幂 way 或 Slice 数）须保证同一物理地址唯一归属单一位置，无漏洞无重复。
+    formal_hint: |
+      (set_a != set_b) |-> (write(set_a) does_not_modify(set_b))
+    exceptions_and_waivers:
+      - 显式声明仅实现稀疏/部分 set 子集并有地址约束（须附配置证据）
+    trigger_recipe: |
+      在 `set=0`、`set=1`、`set=MAX_SET/2`、`set=MAX_SET` 及单比特地址翻转组预先写入独特哨兵，
+      逐组覆写并全组回读核对零串扰；若含多 Slice，逐位翻转哈希参与位验证归属唯一。
+    observation_points: |
+      全部测试 set 的回读 tag/meta/data，以及多 Slice 路由目标与唯一性。
+    classic_pitfall: |
+      set 索引宽度少 1 位导致高半区静默覆盖低半区；或清零/刷新 FSM 边界 `< MAX` 漏掉最后一个 set。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: Cache 地址映射与索引边界约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；写入 {set_a} 串扰了 {set_b}（或 Slice 映射异常：{actual}）。
+      请确认修复索引位宽/边界与哈希函数，或书面豁免 {id}。
+
+  - id: L-CACHE-DATA-RW-B2B-01
+    pack: cache
+    version: "0.1.0"
+    title: 数据/元数据存储阵列连续背靠背读写与模式切换不得串值丢写
+    applies_when:
+      - 模块封装 SRAM/多周期存储读写控制（如 DataStorage、TagArray、MetaArray）或含功能/维护双模式口
+    statement: |
+      连续背靠背读、连续背靠背写、以及读↔写↔维护（如 MBIST）模式紧邻切换时，只要口握手被接受，
+      每次读必须返回自身请求地址的正确多拍/单拍数据，每次写必须完整落盘不丢脉冲、不覆零、不选错宏或 bank。
+    formal_hint: |
+      (storage_req_accepted) |-> (returned_data == golden_mem[req_addr] && no_dropped_write)
+    exceptions_and_waivers:
+      - 接口契约明确要求同 bank 连续访问插入气泡（须核实是否已通过 ready 拉低强制阻塞）
+    trigger_recipe: |
+      1. 在多宏/多 bank 预置全异哨兵值，分别打连续背靠背读（跨宏与同宏）、连续写、写后立刻读、读后立刻写；
+      2. 若存在维护/MBIST 旁路接口，测试连续维护读写与功能/维护并发切换，检查是否丢写或选错阵列宏。
+    observation_points: |
+      每次被接受请求的 ready/ack、返回数据逐拍核对，以及压力结束后全部槽位回读快照。
+    classic_pitfall: |
+      多周期读片选寄存器被后一拍新请求提前覆盖导致选错宏；或连续脉冲写使能被单周期边沿检测吞掉或清零。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: Cache 存储阵列时序完整性约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；背靠背/切换序列 {seq} 出现串值/丢写/选错宏（{actual}）。
+      请确认补齐多拍控制寄存或冲突反压，或书面豁免 {id}。
+
+  - id: L-CACHE-RESET-MID-TX-01
+    pack: cache
+    version: "0.1.0"
+    title: 在途重填/写回/探测期间复位不得产生迟到响应或死锁占用
+    applies_when:
+      - 模块在有在途 MSHR、流水线、写回缓冲或等待探测时可能接收 reset
+    statement: |
+      当模块正处于满载在途状态（存在未完成重填、待写回脏行、等待探测或反压保持）时施加满足最小宽度的 reset，
+      释放后不得冒出复位前旧事务的迟到响应或脏写回，且全部在途槽位、占用掩码与等待位须彻底释放，
+      保证复位后第一批新事务可立即满容量正常工作。
+    formal_hint: |
+      (inflight_busy && reset_pulse) |=> (no_late_old_resp && all_slots_free_for_new_tx)
+    exceptions_and_waivers:
+      - 明确要求外部在复位前完成停机排空且无法在途复位（须附系统复位序列契约）
+    trigger_recipe: |
+      1. 将重填、写回、探测与流水线打满（并拉低出口 ready 制造阻塞）；
+      2. 施加最小声明宽度 reset 后观察静默期是否出现迟到 valid/resp/wb；
+      3. 立刻发起等于最大槽位数的全新事务流，确认无残余占用导致卡死或误重试。
+    observation_points: |
+      释放后静默期全部输出 valid、新事务能否立即吃满全部在途槽并正常返回无旧载荷串扰。
+    classic_pitfall: |
+      只复位了主 `req_valid` 却漏复位某一级子流水 `hold`、`wait_ack` 或输出 `last_cycle` 寄存器，造成迟到伪响应或容量永久少 1。
+    violation_severity_hint: high
+    best_layer: formal
+    source_ref: Cache 在途复位干净性约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；在途复位释放后出现迟到响应/槽位残留（{actual}）。
+      请确认补齐全部在途控制与等待位复位，或书面豁免 {id}。
+
+  # ==========================================================================
+  # H. 冲突 CAM、下电清刷与前端阵列协同 (CAM, Flush & Array Commit Hygiene)
+  # ==========================================================================
+
+  - id: L-CACHE-HAZARD-CAM-MULTIHIT-01
+    pack: cache
+    version: "0.1.0"
+    title: 物理地址 hazard/MSHR/snoop 比较 CAM 不得出现双命中或错路由
+    applies_when:
+      - 模块维护用于冲突检测、重填合并或探测匹配的物理地址 CAM 表项
+    statement: |
+      在任意合法分配、迁移与释放窗口内，同一物理地址在 hazard/MSHR/snoop 比较 CAM 中至多只能命中一个活跃槽位；
+      若发生异常多命中，不得静默按位 OR 混合槽号或错误路由响应，且须显式阻断或上报冲突。
+    formal_hint: |
+      (cam_lookup_valid) |-> $onehot0(cam_hit_vec)
+    exceptions_and_waivers:
+      - 明确允许同址多副本并具备确定性优先级与独立完成计数的结构（须附契约证据）
+    trigger_recipe: |
+      并发向同一物理地址与相邻地址发起分配、重试、探测与释放，检查每个查表拍点的命中向量 popcount 及路由目标。
+    observation_points: |
+      CAM 命中向量、选中槽位 ID、阻塞信号及后续响应/探测路由归属。
+    classic_pitfall: |
+      旧槽位在降级/失效转移期尚未清 valid 即允许新槽位以同地址入表，引发双命中与响应错槽。
+    violation_severity_hint: high
+    best_layer: formal
+    source_ref: Cache CAM 唯一性与路由完整性约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；地址 {addr} 在 CAM 中出现多命中/错路由（{actual}）。
+      请确认收紧释放-重分配互斥或显式报错，或书面豁免 {id}。
+
+  - id: L-CACHE-PWRDN-FLUSH-01
+    pack: cache
+    version: "0.1.0"
+    title: 全量刷回/下电清刷期间须与在途 snoop 和 CMO 维持终结序
+    applies_when:
+      - 模块支持全量 flush、下电前清刷（power-down flush）并与 snoop/CMO 并发交互
+    statement: |
+      全量清刷/下电清刷进行期间，所有脏行必须按序写回下游并等待响应确认；若清刷窗口内到达同址 snoop 或 CMO，
+      必须保持一致的终结序，绝不得丢失脏数据、提前宣告清刷完成或使清刷状态机永久挂死。
+    formal_hint: |
+      (pwrdn_flush_done) |-> (all_dirty_wb_acked && !stuck_flush_fsm)
+    exceptions_and_waivers:
+      - 系统保证进入全量清刷前互连已停发 snoop 且无外部 CMO（须附协议约束）
+    trigger_recipe: |
+      在缓存满载脏行及部分在途 MSHR 时发起全量/下电清刷，并随机穿插同址 snoop 与 CMO 请求，
+      核对脏行写回完整性、清刷完成握手时序以及下电前静默状态。
+    observation_points: |
+      写回事务与 ack 总数、snoop/CMO 响应正确性、清刷完成脉冲及最终阵列有效位。
+    classic_pitfall: |
+      清刷遍历计数器漏计末 set 或在 snoop 抢占后漏清待写回标志，导致提前宣称完成丢脏数据或卡死。
+    violation_severity_hint: high
+    best_layer: it
+    source_ref: Cache 全量清刷与下电排空约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；清刷场景 {scenario} 丢失脏行/提前完成或挂死（{actual}）。
+      请确认修复清刷与并发探测/CMO 的终结序，或书面豁免 {id}。
+
+  - id: L-CACHE-META-CHECK-SYNC-01
+    pack: cache
+    version: "0.1.0"
+    title: 部分元数据更新须同步维护校验码且双行请求保留首错
+    applies_when:
+      - Cache/ICache/Directory 对元数据支持字段级部分更新或执行跨双缓存行查询
+    statement: |
+      对元数据任一子字段执行部分写入/更新时，必须同步重新计算并写入对应奇偶/ECC 校验位，
+      禁止产生伪校验错误；跨双缓存行单笔请求若两行均或仅首行触发异常，必须准确保留首错归因而不被次行状态覆盖。
+    formal_hint: |
+      (partial_meta_write) |=> valid_check_code(updated_meta);
+      (dual_line_req && line0_err) |-> (reported_err == line0_err)
+    exceptions_and_waivers:
+      - 未启用元数据奇偶/ECC 校验或不支持跨双行单笔查询的阵列
+    trigger_recipe: |
+      1. 写入有效行后仅更新状态/标记子字段再读回核对校验标志无误报；
+      2. 对跨双行请求分别制造仅行 0 错、仅行 1 错、双行均错（不同错误类型），校验最终上报错误来源。
+    observation_points: |
+      元数据回读内容、奇偶/ECC 报错信号、以及双行请求异常归因与地址。
+    classic_pitfall: |
+      部分写仅更新载荷字段漏重算校验位；或双行合并逻辑用次行状态直接覆盖首行已置位的异常。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: Cache 元数据校验同步与双行异常约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；场景 {scenario} 下校验失步或首错被覆盖（{actual}）。
+      请确认同步更新校验码并保持首错优先，或书面豁免 {id}。
+
+  - id: L-CACHE-PENDING-WR-DROP-01
+    pack: cache
+    version: "0.1.0"
+    title: 读冲突仲裁不得静默丢弃异路待写且写旁路须对齐阵列入写
+    applies_when:
+      - 缓存阵列在读口优先/冲突仲裁下缓存待写请求，或配套写旁路缓冲表
+    statement: |
+      读访问与某路写访问冲突时，仲裁不得静默丢弃指向其他路/其他槽位的待写更新；
+      写旁路记录的建立与淘汰必须严格与真实阵列写入生效拍点对齐，不得在写未落盘时误宣称命中或丢写。
+    formal_hint: |
+      (pending_wr_diff_way && read_conflict) |-> eventually(wr_committed_to_array)
+    exceptions_and_waivers:
+      - 写请求明确带独立 ready 反压且未握手前允许保持重发（须实测不丢不重）
+    trigger_recipe: |
+      构造持续读冲突叠加异路连续写与写旁路命中查询，排空后全路回读核对每笔写均完整落盘且无旁路幽灵值。
+    observation_points: |
+      写口 ready/接收计数、冲突期读响应、写旁路匹配结果及排空后阵列全路回读。
+    classic_pitfall: |
+      用粗粒度整组 read-busy 掩码直接丢弃异路写脉冲；或写旁路在仲裁前提前更新导致写被丢弃后旁路与阵列失步。
+    violation_severity_hint: medium
+    best_layer: ut
+    source_ref: Cache 读写仲裁与写旁路一致性约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；冲突场景 {scenario} 下待写被丢弃或旁路失步（{actual}）。
+      请确认按路精确门控并对齐旁路提交拍，或书面豁免 {id}。
+
+  - id: L-CACHE-REFILL-COMMIT-HS-01
+    pack: cache
+    version: "0.1.0"
+    title: 重填写入阵列握手 ready 前禁宣称命中且多通道 waymask 须互斥
+    applies_when:
+      - 缓存重填需经独立 `metaWrite`/`dataWrite` 握手写入阵列，或多通道并发维护路占用掩码
+    statement: |
+      重填写事务在元数据与数据写入握手双双完成（`ready` 有效并实际 fire）前，严禁对外将新行宣称为已落盘命中；
+      多通道并行更新同一组 waymask 时须保持互斥与原子合成，不得产生双通道覆写冲突或缺失路标记。
+    formal_hint: |
+      (refill_declared_hit) |-> (meta_write_done && data_write_done)
+    exceptions_and_waivers:
+      - 明确采用旁路转发给当前触发请求（但未写入前仍不得对其他查询宣称阵列命中）
+    trigger_recipe: |
+      1. 分别拉低 `metaWrite.ready` 与 `dataWrite.ready` 数拍，期间向同一地址发起独立查询确认不误报阵列命中且数据无撕裂；
+      2. 同拍触发多通道更新同组 waymask，检查最终占用掩码与路分配互斥性。
+    observation_points: |
+      元数据/数据写口 ready/fire 拍点、外部独立查询 hit/data 以及最终 waymask 逐位状态。
+    classic_pitfall: |
+      重填 FSM 提前拉高 valid 标志却未等待写口 ready，导致读侧命中尚未写入的数据阵列。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: Cache 重填提交握手完整性约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；写口反压/多通道场景 {scenario} 提前宣称命中或 waymask 冲突（{actual}）。
+      请确认补齐写完成握手门控与互斥更新，或书面豁免 {id}。
+
+  - id: L-CACHE-ECC-RMW-01
+    pack: cache
+    version: "0.1.0"
+    title: SECDED 部分写 RMW 须先纠旧错、遇 UE 中止/毒化并防写竞态
+    applies_when:
+      - 缓存或 SRAM 对宽校验字（如 64b/128b ECC 字）执行亚字粒度部分写读-改-写（RMW）
+    statement: |
+      部分写执行读-改-写时必须先校验并纠正未改写字节上的潜伏单比特错（SBE），再合并新字节重算完整校验位
+      （禁跳过纠错或仅对新写字节计算校验而固化静默数据损坏）；读阶段若检出不可纠正错（UE）必须中止写入并上报错误或毒化；
+      背靠背同字 RMW 与并发 snoop 必须互斥或前递防撕裂。
+    formal_hint: |
+      (partial_wr_rmw && latent_sbe_in_unwritten_byte) |=> corrected_and_reencoded;
+      (partial_wr_rmw && ue_detected) |=> (wr_aborted && line_poisoned_or_err)
+    exceptions_and_waivers:
+      - 无 ECC 或校验粒度等于最小可写字节宽度的阵列
+    trigger_recipe: |
+      1. 在未选字节注入 SBE 并向同字其他字节发起部分写，回读确认 SBE 已纠正且新旧字节校验一致；
+      2. 在未选字节注入 UE（DBE）后发起部分写，验证写被抑制且上报错误/毒化；
+      3. 背靠背发射两次同字不同字节部分写，并穿插同址 snoop。
+    observation_points: |
+      读-改-写后的完整数据与校验位、SBE/UE 上报标志、毒化位以及并发 snoop 返回值。
+    classic_pitfall: |
+      部分写优化跳过旧字节纠错直接重算 ECC，把潜伏错误永久封装为“校验合法”的静默数据损坏。
+    violation_severity_hint: critical
+    best_layer: ut
+    source_ref: Cache SECDED 部分写 RMW 与防静默损坏约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；部分写 RMW 场景 {scenario} 出现错误固化/未中止或竞态损坏（{actual}）。
+      请确认补齐完整字纠错、UE 中止毒化与 RMW 原子互斥，或书面豁免 {id}。
+
+  - id: L-CACHE-COH-TRANSIENT-01
+    pack: cache
+    version: "0.1.0"
+    title: 一致性瞬态状态完备、单写多读不变量与单地址写总序一致
+    applies_when:
+      - 多级或多核一致性缓存/目录在稳定态（如 I/S/M）间经由异步瞬态过渡态（如 IS_D/IM_AD/MI_A）迁移
+    statement: |
+      任意瞬态等待态收到并发外来探测/失效/替换/数据响应均必须有合法完备的转移或受控延迟规则，
+      严禁丢失唤醒或退化为非法态；全局始终满足单写者或多读者（SWMR）不变量，且所有观察者对同一地址的写操作须看到单一一致总序。
+    formal_hint: |
+      always(num_writers(line) == 0 || (num_writers(line) == 1 && num_readers(line) == 0))
+    exceptions_and_waivers:
+      - 非一致性只读或单核直通缓存
+    trigger_recipe: |
+      在每一类瞬态等待态（等数据、等授权、等失效确认、等写回确认）交叉注入探测、失效、二次请求与延迟响应；
+      配合多核单地址读写总序 litmus 序列检查是否出现不同核心看到相反写序。
+    observation_points: |
+      各副本权限集合、并发写者数量、迁移状态机合法性及各观察者读回值序列。
+    classic_pitfall: |
+      只覆盖稳定态×请求表而遗漏瞬态态下再次收到降级/失效探测，导致双写者或永久卡死。
+    violation_severity_hint: critical
+    best_layer: formal
+    source_ref: 经典内存一致性与缓存瞬态状态协议原理
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；瞬态态 {state} 遇并发事件 {ev} 违反 SWMR 或写总序（{actual}）。
+      请确认补齐瞬态转换矩阵与并发序列化，或书面豁免 {id}。
+
+  - id: L-CACHE-VNET-DEADLOCK-01
+    pack: cache
+    version: "0.1.0"
+    title: 一致性请求/转发/响应虚拟网络或缓冲类须解耦防循环依赖死锁
+    applies_when:
+      - 多通道一致性缓存、目录或互连节点同时处理新请求、前向探测与完成响应缓冲
+    statement: |
+      协议高优先级响应/确认（如完成应答与写回确认）绝不得被低优先级新请求队列填满所阻塞；
+      必须通过独立虚拟网络/缓冲池或专用预留确保不存在 Request↔Forward↔Response 的循环等待死锁环。
+    formal_hint: |
+      (req_queue_full) |-> eventually(resp_or_ack_still_makes_progress)
+    exceptions_and_waivers:
+      - 单在途串行协议且证明物理上无环路依赖的实现
+    trigger_recipe: |
+      持续灌满请求输入缓冲并施加反压，同时在远端注入需要高优先级响应/探测确认才能排空在途事务的流量，
+      检验高优先级通道仍能独立推进完成并解开拥堵。
+    observation_points: |
+      低优先级缓冲满载期间高优先级响应/确认的 ready、fire 推进情况及系统恢复时间。
+    classic_pitfall: |
+      将请求与响应/探针复用进同一共享 FIFO 且未预留专用通道槽，满载即形成协议级死锁。
+    violation_severity_hint: critical
+    best_layer: formal
+    source_ref: 一致性互连虚拟网络无死锁设计原理
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；低优请求打满时高优消息 {msg} 被阻塞引发循环死锁（{actual}）。
+      请确认隔离虚拟网络/缓冲池或补齐专用预留，或书面豁免 {id}。

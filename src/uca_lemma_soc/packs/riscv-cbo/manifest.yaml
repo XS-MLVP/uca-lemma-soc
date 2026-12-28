@@ -1,0 +1,21 @@
+pack_id: riscv-cbo
+version: "0.1.0"
+tier: 1
+kind: protocol
+title: RISC-V Zicbom / Zicboz / FENCE.I 缓存管理约束引理
+description: Opt-in architectural constraint lemmas distilled from public RISC-V CMO (Zicbom/Zicboz/Zicbop) and FENCE.I specifications (original wording, no verbatim spec copy).
+license: Apache-2.0
+tags:
+  - riscv
+  - cbo
+  - zicbom
+  - zicboz
+  - fencei
+lemmas_file: lemmas.yaml
+auto_match_hints:
+  - (?:^|[^A-Za-z])cbo(?:_|\.)?(?:inval|clean|flush|zero)?(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])zicbo[mzp](?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])cbom(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])cboz(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])fencei(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])fence_i(?:[^A-Za-z]|$)

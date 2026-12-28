@@ -1,0 +1,19 @@
+pack_id: aia
+version: "0.1.0"
+tier: 1
+kind: protocol
+title: RISC-V AIA（IMSIC / APLIC / PLIC）中断控制器约束引理
+description: Opt-in architectural constraint lemmas for RISC-V AIA (IMSIC, APLIC) and PLIC interrupt controllers covering ID bounds, indirect CSR access, MSI races, xtopi arbitration, guest isolation, and ack lifecycle (original wording, no verbatim spec copy).
+license: Apache-2.0
+tags:
+  - riscv
+  - aia
+  - imsic
+  - aplic
+  - plic
+  - interrupt
+lemmas_file: lemmas.yaml
+auto_match_hints:
+  - '(?:^|[^A-Za-z])(?:imsic|aplic|plic)(?:[^A-Za-z]|$)'
+  - '(?:^|[^A-Za-z])(?:seteipnum|eidelivery|xiselect|mireg|sireg|vsireg|vstopi|mtopi|stopi|topei)(?:[^A-Za-z]|$)'
+  - '(?:^|[^A-Za-z])(?:genmsi|sourcecfg|mmsiaddrcfg|hvictl|vgein)(?:[^A-Za-z]|$)'

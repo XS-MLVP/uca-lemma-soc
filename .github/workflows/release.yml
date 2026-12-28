@@ -1,0 +1,132 @@
+name: Release uca-lemma-soc
+
+on:
+  repository_dispatch:
+    types: [version-tagged]
+  workflow_dispatch:
+    inputs:
+      release_name:
+        description: "Existing version tag (vX.Y.Z)"
+        required: true
+        type: string
+      publish_pypi:
+        description: "Publish wheel and sdist to PyPI via Trusted Publishing"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      commit: ${{ steps.version.outputs.commit }}
+      publish_pypi: ${{ steps.version.outputs.publish_pypi }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: version
+        env:
+          TAG: ${{ github.event.client_payload.tag || inputs.release_name }}
+          EXPECTED_SHA: ${{ github.event.client_payload.sha }}
+          PUBLISH_PYPI: ${{ (github.event_name == 'repository_dispatch' || inputs.publish_pypi) && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ "$PUBLISH_PYPI" == true ]]; then
+            args+=(--require-semver)
+          fi
+          commit="$(python .github/scripts/version_policy.py resolve "${args[@]}" -- "$TAG")"
+          if [[ "$GITHUB_EVENT_NAME" == repository_dispatch && "$EXPECTED_SHA" != "$commit" ]]; then
+            echo "Dispatched commit does not match $TAG on main." >&2
+            exit 1
+          fi
+          printf 'tag=%s\ncommit=%s\npublish_pypi=%s\n' "$TAG" "$commit" "$PUBLISH_PYPI" >> "$GITHUB_OUTPUT"
+
+  build-distributions:
+    needs: resolve
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.resolve.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build and verify uca-lemma-soc distribution from tag
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python -m pip install build twine pyyaml pytest 'setuptools-scm>=8' wheel
+          python .github/scripts/check_pack_versions.py "$TAG"
+          python -m pytest -q tests/test_validate_packs.py
+          python -m build --outdir dist
+          python -m twine check --strict dist/*
+          python - "$TAG" <<'PY'
+          from email.parser import BytesParser
+          from pathlib import Path
+          import sys
+          from zipfile import ZipFile
+
+          expected = sys.argv[1].removeprefix("v")
+          wheel, = Path("dist").glob("*.whl")
+          sdist, = Path("dist").glob("*.tar.gz")
+          parser = BytesParser()
+          with ZipFile(wheel) as zf:
+              meta_name, = [n for n in zf.namelist() if n.endswith(".dist-info/METADATA")]
+              meta = parser.parsebytes(zf.read(meta_name), headersonly=True)
+          assert meta["Name"].lower() == "uca-lemma-soc" and meta["Version"] == expected
+          print(f"Verified {wheel.name} and {sdist.name}: {meta['Name']} {meta['Version']}")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uca-lemma-soc-dist-${{ needs.resolve.outputs.tag }}
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+
+  pypi:
+    needs: [resolve, build-distributions]
+    if: needs.resolve.outputs.publish_pypi == 'true'
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: uca-lemma-soc-pypi-${{ needs.resolve.outputs.tag }}
+      cancel-in-progress: false
+    permissions:
+      id-token: write
+    environment:
+      name: pypi
+      url: https://pypi.org/p/uca-lemma-soc
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: uca-lemma-soc-dist-${{ needs.resolve.outputs.tag }}
+          path: dist
+      - name: Publish with PyPI Trusted Publishing (OIDC)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
+
+  github-release:
+    needs: [resolve, build-distributions]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: uca-lemma-soc-dist-${{ needs.resolve.outputs.tag }}
+          path: dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve.outputs.tag }}
+          generate_release_notes: true
+          files: dist/*

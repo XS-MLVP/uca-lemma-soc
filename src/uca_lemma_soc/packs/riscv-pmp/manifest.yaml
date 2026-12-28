@@ -1,0 +1,17 @@
+pack_id: riscv-pmp
+version: "0.1.0"
+tier: 1
+kind: protocol
+title: RISC-V PMP / PMA 物理内存保护与有效特权约束引理
+description: Opt-in architectural constraint lemmas for RISC-V PMP/PMA rule matching, CSR-to-comparator consistency, TOR lock boundaries, grain masks, M-mode locked execute blocking, and effective-privilege checks (original wording, no verbatim spec copy).
+license: Apache-2.0
+tags:
+  - riscv
+  - pmp
+  - pma
+  - tor
+  - mpt
+lemmas_file: lemmas.yaml
+auto_match_hints:
+  - '(?:^|[^A-Za-z])(?:pmp|pmpcfg|pmpaddr|pma|pmachecker|pmpentry)(?:[^A-Za-z]|$)'
+  - '(?:^|[^A-Za-z])(?:mprv|hlvx|hlv|hsv|mpt)(?:[^A-Za-z]|$)'

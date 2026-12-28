@@ -1,0 +1,26 @@
+pack_id: riscv-mmu
+version: "0.1.0"
+tier: 1
+kind: protocol
+title: RISC-V MMU / TLB / PMP / PMA / PBMT 约束引理
+description: Opt-in architectural constraint lemmas distilled from public RISC-V Privileged (Sv39/48/57, H, Svnapot, Svpbmt, PMP/PMA) specifications (original wording, no verbatim copy).
+license: Apache-2.0
+tags:
+  - riscv
+  - mmu
+  - tlb
+  - ptw
+  - pmp
+  - pma
+  - pbmt
+lemmas_file: lemmas.yaml
+auto_match_hints:
+  - (?:^|[^A-Za-z])(?:i|d|l2)?tlb(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])(?:h|ll)?ptw(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])pte(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])pbmt(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])sfence(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])pmp(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])satp(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])hgatp(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])gpaddr(?:[^A-Za-z]|$)

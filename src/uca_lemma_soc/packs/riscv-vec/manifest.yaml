@@ -1,0 +1,19 @@
+pack_id: riscv-vec
+version: "0.1.0"
+tier: 1
+kind: protocol
+title: RISC-V 向量扩展（RVV）配置 / 算术 / 访存 / 触发约束引理
+description: Opt-in architectural constraint lemmas for RISC-V Vector (RVV) configuration ordering, overlap legality, widening, mask/reduction, segment/stride memory, trap isolation, and per-element triggers (original wording, no verbatim spec copy).
+license: Apache-2.0
+tags:
+  - riscv
+  - rvv
+  - vector
+  - vset
+  - vseg
+lemmas_file: lemmas.yaml
+auto_match_hints:
+  - '(?:^|[^A-Za-z])(?:vsetvli|vsetivli|vsetvl|vstart|vxsat|vxrm)(?:[^A-Za-z]|$)'
+  - '(?:^|[^A-Za-z])(?:vlmul|vsew|vlseg|vsseg|vlsseg|vssseg|vleff|vmerge)(?:[^A-Za-z]|$)'
+  - '(?:^|[^A-Za-z])(?:vfred|vred|vseg|vecmem|vecunit)(?:[^A-Za-z]|$)'
+  - '(?:^|[^A-Za-z])rvv(?:[^A-Za-z]|$)'

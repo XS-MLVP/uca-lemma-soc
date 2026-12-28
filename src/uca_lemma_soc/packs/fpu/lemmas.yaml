@@ -1,0 +1,167 @@
+# Floating-Point Unit (IEEE-754) Constraint Lemmas (fpu@0.1.0)
+# Domain constraints for scalar and vector FP flags, multi-precision pipe alignment, and iterative div/sqrt FSM hygiene.
+
+lemmas:
+  - id: L-FPU-FLAG-EXC-01
+    pack: fpu
+    version: "0.1.0"
+    title: 浮点运算、转换、比较与符号注入的 IEEE-754 异常标志精确性
+    applies_when:
+      - 标量或向量浮点单元生成异常标志（`NV`/`DZ`/`OF`/`UF`/`NX`）并支持多种舍入模式
+    statement: |
+      浮点指令须严格按 IEEE-754 及目标 ISA 语义置位/清零异常标志：涉及 NaN 的有序或信号比较须准确置 `NV`；
+      精确表示范围内的整数↔浮点转换及向零截断（`RTZ`）不得误置 `NV` 或遗漏 `NX`；非算术操作（如符号注入）
+      不得产生算术异常标志；输入存在非零旧标志时，单指令累积结果须与本次实际异常严格一致。
+    formal_hint: |
+      (is_sign_injection) |-> (exc_flags_delta == 0);
+      (is_nan_ordered_cmp) |-> (exc_flags_delta.NV == 1)
+    exceptions_and_waivers:
+      - 明确标为不产生 IEEE-754 异常标志的专用近似算子（须附规格文档）
+    trigger_recipe: |
+      对定点↔浮点边界（含精确可表示值、±极值、溢出舍入沿、`-2^k` 下 `RTZ`）、`roundnx`、sNaN/qNaN 比较与符号注入
+      遍历全部舍入模式，分别在旧标志为 0 与非 0 下单步核对增量标志。
+    observation_points: |
+      结果位模式、5 位异常标志（`NV/DZ/OF/UF/NX`）单步增量及累积结果。
+    classic_pitfall: |
+      舍入前后溢出判序颠倒把 `NX` 误报 `NV`；复用算术路径实现比较/符号注入泄漏杂散 `UF`/`NX`；漏接 NaN `NV` 旁路。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: IEEE-754 浮点异常标志精确性约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；操作 {op}（rm={rm}, inp={inp}）标志={actual}，期望 {expected}。
+      请确认修复标志判序与非算术操作屏蔽，或书面豁免 {id}。
+
+  - id: L-FPU-PREC-PIPE-01
+    pack: fpu
+    version: "0.1.0"
+    title: 多精度浮点结果与伴随标志拍点对齐及转换操作编码无冲突
+    applies_when:
+      - 浮点流水线包含多级不同延迟、多种转换精度（半/单/双精度）与共享结果/标志多路选择器
+    statement: |
+      每笔浮点操作写回的结果数据与对应异常标志（含格式选择信号）必须来自同一事务且严格同拍对齐；
+      不同方向或不同源/目的宽度的转换操作必须拥有唯一无冲突的内部操作编码，并在全部支持位宽下以目标精度运算输出。
+    formal_hint: |
+      (fp_wb_fire) |-> (wb_data.tx_id == wb_fflags.tx_id && distinct_conv_opcodes)
+    exceptions_and_waivers:
+      - 单精度固定延迟、无共享流水多路复用的极简算子
+    trigger_recipe: |
+      背靠背混发不同延迟、不同精度（含半↔单↔双与加宽/缩窄双向组合）且交替产生有错/无错标志的指令，
+      并在输出反压与气泡注入下逐拍核对数据与标志配对。
+    observation_points: |
+      写回数据、伴随 `fflags`、目标精度格式与内部操作编码译码结果。
+    classic_pitfall: |
+      对数据通路打了流水拍却漏拍 `fflags` 选择信号；两个互逆转换共享同一内部操作码依赖隐式旁路区分。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: 多精度浮点流水对齐与编码约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；混发/转换场景 {scenario} 标志错拍或编码冲突（{actual}）。
+      请确认对齐标志流水拍数并分离转换编码，或书面豁免 {id}。
+
+  - id: L-FPU-ITER-FSM-01
+    pack: fpu
+    version: "0.1.0"
+    title: 迭代除/开方单元复位与冲刷干净无 X 传播且完结关门控
+    applies_when:
+      - 模块包含多周期迭代状态机实现的除法或开方子单元，并支持 `flush`/`kill` 或动态时钟门控
+    statement: |
+      迭代状态机的状态寄存器与关键控制位在复位释放及任意在途拍收到 `flush`/`kill` 后必须落入确定合法状态，
+      严禁产生或传播 X 态造成状态机锁死；取消完成后子单元必须回归空闲并关闭不必要的动态时钟使能。
+    formal_hint: |
+      (rst_or_flush_in_iter) |=> (!$isunknown(fsm_state) && eventually(fsm_idle && !clk_en_active))
+    exceptions_and_waivers:
+      - 无内部迭代状态机的全组合/固定流水除法或开方实现
+    trigger_recipe: |
+      开启四态 X-prop 仿真，在迭代状态机的每一阶段拍点及特殊输入（0、NaN、非规约数、最小位宽）注入 `flush`/`kill`，
+      检查 FSM 确定态、后续新事务可接受性及门控时钟关闭。
+    observation_points: |
+      迭代 FSM 状态位确定性、busy/ready 恢复、门控时钟使能及后续正常交易输出。
+    classic_pitfall: |
+      外层包装拉低 `valid` 却未向窄位宽迭代子核传冲刷；复位仅清顶层漏清内部阶段；门控时钟置位漏 `flush` 清除路径。
+    violation_severity_hint: high
+    best_layer: formal
+    source_ref: 迭代除开方 FSM 卫生与冲刷约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；迭代阶段 {stage} 复位/冲刷后异常（{actual}）。
+      请确认补齐子核冲刷、状态复位与门控关闭路径，或书面豁免 {id}。
+
+  - id: L-FPU-TININESS-SUBNORM-01
+    pack: fpu
+    version: "0.1.0"
+    title: 极小数（tininess）前后判据一致且非规约数移位/粘滞位精确
+    applies_when:
+      - 浮点单元支持非规约数（subnormal）渐进下溢及 `UF`/`NX` 下溢标志生成
+    statement: |
+      极小数下溢判据（舍入前 `before-rounding` 或舍入后 `after-rounding`）必须在全流水与全精度下严格与目标架构规范一致
+      （对齐 `SoftFloat`/`TestFloat` 参考语义）；非规约数入口规格化、右移对齐与粘滞位（sticky）计算不得差 1 位。
+    formal_hint: |
+      (in_subnormal_boundary) |-> (res_and_uf_match_ref(tininess_mode))
+    exceptions_and_waivers:
+      - 明确声明非规约冲零（FTZ）模式的专用算子（须核对 `UF`/`NX` 与文档一致）
+    trigger_recipe: |
+      针对 `f16`/`f32`/`f64` 构造刚好落在最小规约数 `±1 ulp` 与舍入后进位跃迁至规约数边界的输入，
+      遍历全部舍入模式对比 `TestFloat`/参考模型结果及 `UF`/`NX` 标志。
+    observation_points: |
+      结果位模式（尤其最小规约/最大非规约边界）、`UF` 与 `NX` 标志组合。
+    classic_pitfall: |
+      乘加器与除法器混用不同 tininess 判据；或非规约数右移超出位宽时漏并入 sticky 位。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: IEEE-754 与 Berkeley TestFloat 下溢/非规约测试准则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；非规约边界 {case} 结果或 UF/NX 错误（{actual}，期望 {expected}）。
+      请确认统一 tininess 判据与 sticky 移位，或书面豁免 {id}。
+
+  - id: L-FPU-NAN-SIGNZERO-01
+    pack: fpu
+    version: "0.1.0"
+    title: 规范 NaN、fmin/fmax(m) 差异与负零（-0.0）符号传播精确
+    applies_when:
+      - 浮点单元实现 NaN 生成、最值比较（`fmin`/`fmax`/`fminm`/`fmaxm`）或有符号零算术
+    statement: |
+      产生非法新 NaN 时必须输出目标架构定义的规范安静 NaN（如正符号零载荷）；
+      `fmin`/`fmax` 与 `fminm`/`fmaxm` 须各自严格遵守 sNaN/qNaN 传播差异及 `+0.0` vs `-0.0` 优先级；
+      除/乘/加减涉及 `-0.0` 时符号位须精确符合规范（如 `1 / -0.0 = -inf`）。
+    formal_hint: |
+      (op_creates_new_nan) |-> is_arch_canonical_nan(res);
+      (div_pos_by_neg_zero) |-> (res == NEG_INF && dz_flag)
+    exceptions_and_waivers:
+      - 仅支持无符号定点或不含 NaN/负零语义的近似单元
+    trigger_recipe: |
+      遍历 sNaN/qNaN（带非零载荷）/数字/`+0.0`/`-0.0`/`±inf` 两两组合覆盖 `fmin`/`fmax`/`fminm`/`fmaxm`/加减乘除开方。
+    observation_points: |
+      完整输出位（含符号位、静默位与载荷清零）及 `NV`/`DZ` 标志。
+    classic_pitfall: |
+      把 `fmin(-0.0, +0.0)` 错判为 `+0.0`；或错误保留输入 NaN 载荷违反规范 NaN 要求。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: IEEE-754 规范 NaN 与有符号零准则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；NaN/零符号场景 {case} 输出或标志错（{actual}，期望 {expected}）。
+      请确认修复规范 NaN 与符号位逻辑，或书面豁免 {id}。
+
+  - id: L-FPU-ZFH-FCVT-01
+    pack: fpu
+    version: "0.1.0"
+    title: Zfh/Zvfh 半精度转换与整数溢出饱和及半数舍入边界准确
+    applies_when:
+      - 实现 `Zfh`/`Zvfh` 半精度运算或浮↔整 `fcvt` 转换（含向量加宽/缩窄转换）
+    statement: |
+      浮点转整数超范围（含 NaN 与 `±inf`）必须按有/无符号饱和至规范极值并置 `NV`（而非 `NX`）；
+      半数点（`.5`）须严格遵守舍入模式；`Zfh`/`Zvfh` 在狭小动态范围下的非规约与 NaN-boxing/尾掩码策略须准确。
+    formal_hint: |
+      (fcvt_f2i_oob_or_nan) |-> (res == arch_sat_val && nv_flag && !nx_flag)
+    exceptions_and_waivers:
+      - 未实现 `Zfh`/`Zvfh`（仅校验适用精度下的 `fcvt` 溢出饱和与半数点）
+    trigger_recipe: |
+      针对有/无符号 32/64 位整数覆盖 `INT_MAX`、`INT_MIN` 邻域 ±0.5/±1、`±inf`、NaN 及 `f16↔f32↔f64` 极值与非规约输入。
+    observation_points: |
+      转换输出值、NaN-boxing 高位、饱和极值及 `NV/OF/UF/NX` 标志。
+    classic_pitfall: |
+      `fcvt` 无符号负输入错饱和为最大值或漏置 `NV` 反而误置 `NX`；或半精度 `fcvt` 丢失非规约精度。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: IEEE-754 与 RISC-V Zfh/Zvfh 转换边界约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；转换场景 {case} 饱和/舍入/标志错误（{actual}，期望 {expected}）。
+      请确认修复转换极值映射与标志判定，或书面豁免 {id}。

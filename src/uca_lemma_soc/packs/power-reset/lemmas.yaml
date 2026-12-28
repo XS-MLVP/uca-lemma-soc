@@ -1,0 +1,169 @@
+# Low-Power Drain, Isolation Clamp & Async Reset Constraint Lemmas (power-reset@0.1.0)
+# Domain constraints for power-domain quiesce, UPF isolation polarity, async reset sync-release, and ICG reset.
+
+lemmas:
+  - id: L-PWR-DRAIN-COH-01
+    pack: power-reset
+    version: "0.1.0"
+    title: 排空/WFI/Halt/下电握手真实反映静默且重上电不损一致性
+    applies_when:
+      - 核心、前端或簇支持 `WFI`、暂停（halt/reset-halt）、缓存刷回或动态电源域上下电
+    statement: |
+      触发 `flush`/`WFI`/`halt` 或下电流程后，静默/无在途操作（`no_op`/`idle`）指示必须在全部在途访存、
+      脏行刷回及一致性响应真正排空后可靠置位，禁止提前宣告完成或永久等待；`WFI` 态不得无故自退出破坏下电时序，
+      亦不得屏蔽合法唤醒源；重新上电后执行语义与跨核读回下电前写入数据必须保持一致。
+    formal_hint: |
+      (pwrdn_or_halt_idle_ack) |-> (all_inflight_and_dirty_wb_drained);
+      (power_cycled) |-> (post_wake_coherence_preserved)
+    exceptions_and_waivers:
+      - 无电源关断的纯同步模块（仍须核对 `WFI`/`halt` 排空与唤醒正确性）
+    trigger_recipe: |
+      1. 携带脏行执行 flush+下电流程，对比刷回总量与 `idle` 置位拍点；
+      2. 在 `WFI`/halt/reset-halt 窗口测试合法唤醒与无激励静默保持；
+      3. 执行“多核写入→单核/全核下电→重上电→交叉读校验”循环。
+    observation_points: |
+      在途队列计数、脏行写回总量、`idle`/`no_op` 边沿、唤醒响应及重上电后跨核读回数据。
+    classic_pitfall: |
+      `idle` 指示漏计某在途队列早退丢脏行，或误计后台活动永不静默；下电前未断开一致性连接或未刷完末级缓存。
+    violation_severity_hint: critical
+    best_layer: system
+    source_ref: 低功耗排空、WFI 与上下电一致性约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；排空/上下电场景 {scenario} 早退/卡死或失一致性（{actual}）。
+      请确认补齐全部在途队列排空判据与断链顺序，或书面豁免 {id}。
+
+  - id: L-PWR-ISO-CLAMP-01
+    pack: power-reset
+    version: "0.1.0"
+    title: 电源域隔离钳位值与复位极性一致且隔离期间不漏伪事务
+    applies_when:
+      - 模块跨越可关断电源域边界并包含隔离单元（isolation）、电平转换或电源握手信号
+    statement: |
+      隔离使能激活后，全部受控输出（尤其有效标志、链路/flit valid、低功耗模式指示）必须钳位到协议安全非激活值，
+      严禁向常电域泄漏伪事务或触发断言；隔离钳位值、信号复位默认值与极性定义三者须严格一致；
+      启用低功耗管理时一致性/电源握手请求与应答不得硬接固定常值绕过协议。
+    formal_hint: |
+      (iso_active) |-> (all_clamped_out == safe_inactive_val && !spurious_valid_to_aon)
+    exceptions_and_waivers:
+      - 单电源域无隔离边界的模块（标 NOT_APPLICABLE）
+    trigger_recipe: |
+      在模块活跃发包与随机内部电平下强制拉高隔离使能，检查常电侧接收端口是否出现 valid/flit 跳变或断言；
+      逐信号核对钳位配置、复位默认值与有效极性一致性。
+    observation_points: |
+      隔离期间常电侧接口波形、协议断言计数以及上下电沿毛刺观测。
+    classic_pitfall: |
+      低有效信号被钳位为 0（或复位值为 1 而钳位值为 0），在断电瞬间向互连发射伪数据包或毛刺断言。
+    violation_severity_hint: high
+    best_layer: static
+    source_ref: 电源域隔离钳位与极性一致性约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；隔离信号 {sig} 钳位/极性失配或漏伪事务（{actual}）。
+      请确认对齐钳位值、复位值与有效极性，或书面豁免 {id}。
+
+  - id: L-RST-SYNC-ICG-01
+    pack: power-reset
+    version: "0.1.0"
+    title: 异步复位须同步释放抗邻域 X 态且粘滞错位不被门控时钟锁死
+    applies_when:
+      - 设计包含外部异步复位输入、同步释放器、时钟门控单元（ICG）或掉电重上电复位域
+    statement: |
+      进入同步逻辑的异步复位必须经合法同步释放链避免局部撕裂；掉电重上电窗口内邻域复位输入不得向本域同步器传播 X 态；
+      需在复位期间清零或保持可观测的严重错误/粘滞标志寄存器不得仅依赖可能被 ICG 关断的时钟完成复位退出。
+    formal_hint: |
+      (async_rst_input) |-> sync_deassert_chain;
+      (icg_clk_gated && rst_asserted) |-> sticky_crit_err_still_clears
+    exceptions_and_waivers:
+      - 全同步全局复位且无 ICG 门控的极简子模块
+    trigger_recipe: |
+      1. 对异步复位撤离与时钟沿做亚周期扫频检查各子块首拍一致性；
+      2. 在四态 X-prop 下模拟掉电→邻域复位 X 态→重上电；
+      3. 在功能时钟被 ICG 关断期间拉高严重错误后断言复位，检查错误标志按约定清除。
+    observation_points: |
+      复位同步链输出、邻域 X 态侵入检查以及门控时钟关闭期粘滞错误位复位结果。
+    classic_pitfall: |
+      未同步异步复位直进触发器；或用接在 ICG 门控时钟后的同步复位寄存器存储严重错误导致无法仅靠复位清零。
+    violation_severity_hint: critical
+    best_layer: static
+    source_ref: 异步复位同步释放与 ICG 复位约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；复位/ICG 场景 {scenario} 出现局部撕裂/X 传播或无法清错（{actual}）。
+      请确认补齐同步释放、隔离邻域 X 态并将粘滞错误接入非门控复位，或书面豁免 {id}。
+
+  - id: L-PWR-SEQ-ACK-01
+    pack: power-reset
+    version: "0.1.0"
+    title: 上下电严格按握手序推进：先隔离后断电、等 ack、稳压后撤隔离
+    applies_when:
+      - 电源管理控制器（PMC）编排电源域关断/上电开关、隔离使能、保持恢复与复位释放时序
+    statement: |
+      关电顺序必须满足“先激活隔离→再断电开关（禁止先断电后隔离）”；上电顺序必须等待真实电源开关 `ack`
+      稳定（严禁硬编码固定拍数盲猜）并保持内部复位直至电源稳定、状态恢复完成且隔离撤销前无 X 泄漏。
+    formal_hint: |
+      (pwr_switch_off) |-> $past(iso_asserted);
+      (iso_deasserted) |-> (pwr_ack_stable && rst_recovery_done)
+    exceptions_and_waivers:
+      - 不含开关电源控制器的单域模块（标 NOT_APPLICABLE）
+    trigger_recipe: |
+      分别故意拉长与缩短电源开关 `ack` 延迟，观测断电/上电全过程中隔离、保存、开关、复位与恢复信号的先后边沿。
+    observation_points: |
+      `iso_en`、`pwr_sw_en`、`pwr_ack`、`rst_n`、`save`/`restore` 的时序关系及 X 态检查。
+    classic_pitfall: |
+      上电用固定计数器替代真实 `pwr_ack` 握手，导致 PVT 慢角下提前释放复位或撤隔离。
+    violation_severity_hint: critical
+    best_layer: it
+    source_ref: UPF (IEEE 1801) 电源切换时序验证准则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；电源切换序列 {seq} 违反握手先后序（{actual}）。
+      请确认按隔离/ack/复位/恢复严格互锁编排，或书面豁免 {id}。
+
+  - id: L-PWR-ISO-SUPPLY-01
+    pack: power-reset
+    version: "0.1.0"
+    title: 隔离单元须由常电供电且电源状态表（PST）阻断非法电压组合
+    applies_when:
+      - 设计定义多电源域隔离策略（UPF/电源意图）及电源状态表（PST）
+    statement: |
+      所有可关断域至常电域的跨界路径均须完整部署隔离规则，且隔离单元自身须挂接常电/不掉电供电轨
+      （禁挂接可关断轨致掉电失效）；电源状态表必须明确阻断破坏性非法供电组合（如核心上电但电平转换域断电）。
+    formal_hint: |
+      (cross_sw_to_aon(sig)) |-> (has_iso_rule(sig) && iso_cell_always_on(sig))
+    exceptions_and_waivers:
+      - 纯功能 RTL 无 UPF/电源意图文件（仅需静态标记 NOT_APPLICABLE 并核对接口无浮空）
+    trigger_recipe: |
+      遍历全部跨电源域信号与合法/非法供电状态转换，执行静态 UPF 一致性检查及动态电源感知 X 注入仿真。
+    observation_points: |
+      隔离覆盖清单、隔离单元供电网络归属、PST 合法/非法状态转移结果与常电侧 X 检测。
+    classic_pitfall: |
+      后期新增跨界信号遗漏 `set_isolation`，或误把隔离单元放在可关断源供电轨上使断电时钳位失效。
+    violation_severity_hint: high
+    best_layer: static
+    source_ref: UPF (IEEE 1801) 隔离供电与 PST 一致性约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；跨界信号/供电态 {target} 漏隔离、错供电轨或 PST 冲突（{actual}）。
+      请确认补齐隔离规则并迁移至常电轨，或书面豁免 {id}。
+
+  - id: L-PWR-RETENTION-01
+    pack: power-reset
+    version: "0.1.0"
+    title: 状态保持寄存器 save/restore 严守序且活跃期禁毛刺常电映射正确
+    applies_when:
+      - 可关断电源域包含状态保持寄存器（retention registers）及 save/restore 控制
+    statement: |
+      `save` 必须在断电前完成、`restore` 必须在上电稳定后且退出复位前完成，正常活跃工作期间
+      `save`/`restore` 不得出现毛刺或误脉冲；全部声明保持的寄存器必须挂接常电保持供电轨并在恢复后逐位一致。
+    formal_hint: |
+      (pwr_off_with_ret) |-> (save_before_off && restore_after_on_no_active_glitch)
+    exceptions_and_waivers:
+      - 无状态保持寄存器（冷启动全复位域，标 NOT_APPLICABLE）
+    trigger_recipe: |
+      向保持寄存器写入全异非零哨兵，执行完整“save→断电(注 X)→上电→restore→恢复业务”并穿插活跃期压力测试。
+    observation_points: |
+      `save`/`restore` 控制沿、活跃期无毛刺断言、保持供电轨映射以及恢复后全部状态对比。
+    classic_pitfall: |
+      综合库缺少保持单元导致映射回普通触发器，或 `restore` 信号在退出复位后仍误触发覆写新态。
+    violation_severity_hint: high
+    best_layer: static
+    source_ref: UPF (IEEE 1801) 状态保持验证准则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；保持序列 {scenario} 丢失状态/毛刺或供电错映射（{actual}）。
+      请确认修复 save/restore 互锁并核对保持供电属性，或书面豁免 {id}。

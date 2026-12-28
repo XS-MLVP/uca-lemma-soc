@@ -1,0 +1,540 @@
+# RISC-V CSR / Privilege / Exception / Trigger / AIA Constraint Lemmas (riscv-csr@0.1.0)
+# Distilled from public RISC-V Privileged, Sdtrig/Debug, and AIA specs (original wording, no verbatim copy).
+
+lemmas:
+  - id: L-RVCSR-WARL-WPRI-01
+    pack: riscv-csr
+    version: "0.1.0"
+    title: WARL/WPRI 字段写任意值后须读回合法值且父级关闭须联动子级
+    applies_when:
+      - 模块实现 RISC-V CSR（含 `WARL`/`WPRI`/`WLRL`、保留位或层级使能 CSR 如 `menvcfg`/`senvcfg`/`henvcfg`）
+    statement: |
+      向 `WARL` 字段写入任意非法/越界值时，读回值必须属于规范允许的合法集合（不得保留不可能存在的位）；
+      未实现/只读为零保留位必须恒读 0；当父级配置位关闭某低特权能力时，对应子级配置位须按规范强制只读为零或屏蔽；
+      当宣称实现 S 模式与分页翻译模式时，`*envcfg` 中的规范联动控制位（如 `FIOM`）须与实际能力保持一致而非硬连线为 0。
+    formal_hint: |
+      (csr_write(addr, any_val)) |=> is_legal_warl(addr, csr_read(addr))
+    exceptions_and_waivers:
+      - 明确标为可由软件按约定写入的 `WLRL` 仅约束合法写场景（须区分 `WARL` 与 `WLRL`）
+    trigger_recipe: |
+      1. 向每个目标 CSR 分别写入全 1、全 0、棋盘格及规范禁止的保留位组合后立即读回；
+      2. 在父级配置（如 `menvcfg`）关闭相应扩展位后，写入子级配置（如 `senvcfg`）全 1 再读回核对是否强制为 0。
+    observation_points: |
+      CSR 写后读回值、各保留位/低对齐位、以及子级 CSR 在父级开关切换前后的值。
+    classic_pitfall: |
+      `htval`/`mtval2` 等 CSR 保留了合法地址不可能出现的位；或 `menvcfg` 关闭某功能后 `senvcfg` 对应位仍可写可读回 1。
+    violation_severity_hint: medium
+    best_layer: ut
+    source_ref: RISC-V Privileged Spec WARL/WPRI 规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；CSR {csr} 写入 {wr_val} 后读回非法值 {rd_val}。
+      请确认补齐合法化掩码或父子配置联动，或书面豁免 {id}。
+
+  - id: L-RVCSR-PRIV-GATE-01
+    pack: riscv-csr
+    version: "0.1.0"
+    title: 越权 CSR 访问与被拦截操作不得产生任何可见状态副作用
+    applies_when:
+      - 模块实现按特权级（M/S/HS/VS/U/VU）或配置位门控的 CSR/中断认领接口
+    statement: |
+      低特权级访问高特权 CSR、写只读 CSR、或在禁用配置下执行受限指令/中断 claim 时，
+      必须触发对应非法/虚拟指令或拒绝响应，且绝不得改变目标寄存器、中断 pending 位或内部状态。
+    formal_hint: |
+      (csr_access_denied) |=> ($stable(target_state) && trap_or_reject)
+    exceptions_and_waivers:
+      - 架构明确规定特定只读查询不产生副作用且不 trap（须附规范条款）
+    trigger_recipe: |
+      遍历所有特权级（M/S/VS/U/VU）与只读/禁用态，尝试读/写/清/认领受保护 CSR 或中断项，
+      随后切回合法高特权读取确认内部状态未被悄悄篡改。
+    observation_points: |
+      trap/illegal/virtual exception 信号，以及切回高特权后回读的 CSR 与 pending/eip 状态。
+    classic_pitfall: |
+      异常判断与状态清除并行生效，导致非法特权执行 `claim` 或写受保护 CSR 时虽上报 trap 却仍清除了 `eip`/修改了值。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V Privileged Spec 特权检查规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；越权访问 {op}（特权 {priv}）产生副作用 {actual} 或未正确拦截。
+      请确认用 `!denied` 门控写/清操作，或书面豁免 {id}。
+
+  - id: L-RVCSR-EXC-PRIO-01
+    pack: riscv-csr
+    version: "0.1.0"
+    title: 同拍多异常按规范优先级裁决且高优硬件/访问错不得被覆盖
+    applies_when:
+      - 模块在译码、访存、MMU 或退休阶段汇总多种异常 cause
+    statement: |
+      当同一指令或同一拍同时触发多个异常（例如硬件错误 vs 非法指令 vs 虚拟指令、访问错误 vs 页错误、
+      断点/触发器 vs 访存异常）时，必须严格按 RISC-V 规范优先级上报最高优先级 cause，不得被后级或编码兜底覆盖。
+    formal_hint: |
+      (exc_a && exc_b && prio(a) > prio(b)) |-> (reported_cause == cause(a))
+    exceptions_and_waivers:
+      - 规范明文标为实现定义（implementation-defined）的相对优先级（须引用条款）
+    trigger_recipe: |
+      成对注入同时成立的高/低优先级异常（如取指硬件错误+非法指令编码、G-stage/VS-stage 双异常、断点+页错），
+      核对最终上报 cause 与对应 `xtval`/`xtval2`。
+    observation_points: |
+      最终异常 valid、cause 编号、`xtval`/`xtval2`/`epc` 以及被屏蔽低优异常无残留副作用。
+    classic_pitfall: |
+      译码阶段用优先级较低的 `illegalInstr`/`virtualInstr` 覆盖了前端传入的高优先级硬件错误 cause。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V Privileged Spec 同步异常优先级
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；并发异常 ({exc_hi}, {exc_lo}) 上报了错误 cause={actual}（期望 {expected}）。
+      请确认修正异常优先级选择，或书面豁免 {id}。
+
+  - id: L-RVCSR-XTVAL-FMT-01
+    pack: riscv-csr
+    version: "0.1.0"
+    title: epc/tval/htval/mtval2 保持完整有效位宽与规范对齐格式
+    applies_when:
+      - 模块生成或传递异常/重定向的 `epc`、`mtval`/`stval`、`htval`/`mtval2` 或 GPA/VA 值
+    statement: |
+      异常报告地址不得截断高位有效位，也不得在将物理/客体物理地址（如 `GPA >> 2`）写入 `htval`/`mtval2`
+      时误用虚拟地址符号扩展或混入无关指令偏移；无异常/未启用某扩展时的固定置零不得误截断有效异常地址。
+    formal_hint: |
+      (trap_with_addr) |-> (xtval == expected_full_width_fmt(addr))
+    exceptions_and_waivers:
+      - 明确按规范允许写入 0 的可选 `xtval` 情形（须引用条款并核实全配置一致）
+    trigger_recipe: |
+      使用高位非零、跨半区边界以及需要右移 2 位的 GPA/VA 触发指令/访存/页表读取类异常（含跨页与紧跟 `satp` 写），
+      逐位核对 `epc`、`xtval`、`htval`、`mtval2`。
+    observation_points: |
+      异常写入的完整 `epc`/`mtval`/`stval`/`htval`/`mtval2` 位模式（重点检查高位与最低 2 位对齐）。
+    classic_pitfall: |
+      把 `mtval2`/`htval` 当成符号扩展 VA 格式化；或 RVV/跨页/后端故障路径截断 GPA 高位。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V Privileged / Hypervisor Spec xtval 格式规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；异常 {cause} 地址 {addr} 写入 {csr} 为 {actual}（期望 {expected}）。
+      请确认修正位宽与格式化逻辑，或书面豁免 {id}。
+
+  - id: L-RVCSR-XRET-MODE-01
+    pack: riscv-csr
+    version: "0.1.0"
+    title: xRET 特权切换与事件过滤须准确保留来源特权态
+    applies_when:
+      - 模块实现 `MRET`/`SRET`/`MNRET` 或按特权态过滤性能计数/异常/中断事件
+    statement: |
+      执行 `xRET`（含不可屏蔽中断返回 `MNRET`）时须按规范原子恢复目标特权级、中断使能栈与虚拟化状态
+      （如 `MNRET` 正确保留/恢复 `MNPV`），并防范未初始化陷阱向量导致的异常黑洞与双异常叠加状态错乱；
+      凡按指令发生时特权级过滤的事件（如 `minstret`、采样或调试事件），必须锁存 `xRET` 发射前的来源特权级，
+      不得误用切换后的目标特权级。
+    formal_hint: |
+      (xret_retire) |-> (new_priv == saved_pp && filter_uses(old_priv))
+    exceptions_and_waivers:
+      - 无特权级过滤或单 M-mode 实现
+    trigger_recipe: |
+      在不同特权级切换组合（M->S、M->U、S->U、HS->VS/VU）下执行 `xRET`，
+      核对切换后 CSR 状态栈，并检查禁止低特权计数配置下 `xRET` 本身是否按原特权准确计数/过滤。
+    observation_points: |
+      `priv`、`mstatus`/`sstatus`/`hstatus` 相关位、跳转目标 PC 以及受特权门控的计数器增量。
+    classic_pitfall: |
+      多拍延迟管道中直接采样当前（已切换后的）特权级用于退休过滤，导致 `mret` 指令本身按 U/S 态错计。
+    violation_severity_hint: medium
+    best_layer: ut
+    source_ref: RISC-V Privileged Spec xRET 语义
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；执行 {xret}（{from_priv}->{to_priv}）后出现状态/计数偏差（{actual}）。
+      请确认锁存来源特权级并核对状态栈恢复，或书面豁免 {id}。
+
+  - id: L-RVCSR-TRIG-RST-01
+    pack: riscv-csr
+    version: "0.1.0"
+    title: 硬件触发器 tdata 复位干净且全宽匹配不忽略或借用高位
+    applies_when:
+      - 模块实现 RISC-V Debug/Sdtrig 触发器比较（前端/后端/访存 trigger）
+    statement: |
+      触发器控制与匹配寄存器（`tdata1`/`tdata2` 等）在复位后不得残留未知值导致首次未配置使能时误触发或漏触发；
+      地址匹配必须使用目标指令/访存自身的完整有效位宽（在启用指针掩码时按规范采用掩码后虚拟地址，
+      对拆分/维护指令采用架构地址），不得忽略高位、不得借用其他并排通道高位，且多副本触发器状态须同步复位。
+    formal_hint: |
+      (trig_match) |-> (full_width_addr_cmp(own_pc_or_va, tdata2) && !unreset_false_match)
+    exceptions_and_waivers:
+      - 明确由启动固件保证在启用触发前全量写入且已登记书面豁免
+    trigger_recipe: |
+      1. 复位释放后**不预先写 `tdata2`** 直接发起匹配探针，并与显式写 0 对照；
+      2. 仅翻转 `tdata2` 最高位与中间位，以及在多条并行指令间让高位不同，验证精准匹配且不借用槽 0 高位。
+    observation_points: |
+      触发输出命中向量、breakpoint cause 以及多槽并行时各槽独立命中情况。
+    classic_pitfall: |
+      比较器截取低位而忽略 `tdata2` 高位，或并行多取指槽为省面积共享槽 0 高位 PC 造成跨块误触发；或漏复位 `tdata`。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V Sdtrig/Debug 触发器规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；触发器场景 {scenario} 观测到误/漏触发（{actual}）。
+      请确认补齐复位与全宽独立匹配，或书面豁免 {id}。
+
+  - id: L-RVCSR-AIA-GATE-01
+    pack: riscv-csr
+    version: "0.1.0"
+    title: 中断控制器/AIA 索引不截断回绕且禁用或并发写入不丢事件
+    applies_when:
+      - 模块实现 RISC-V PLIC、APLIC 或 IMSIC（含 `vgein`、`topi`/`topei`、`eip`、`eidelivery`、`claim`/`complete`）
+    statement: |
+      越界或不存在的中断源/客户机索引（如 `vgein` 或 `complete` ID 超出实现数量）不得通过高位截断回绕命中低号有效项；
+      `delivery/enable=0` 时不得对外拉起对应中断信号；连续 MSI/多文件同拍写入时不得丢失已返回成功响应的写入事件。
+    formal_hint: |
+      (idx > MAX_VALID_IDX) |-> (!affects_valid_entry(idx & MASK));
+      (!enable) |-> (!irq_out)
+    exceptions_and_waivers:
+      - 上游/WARL 已在写入口将越界索引钳位合法且不会命中错误项（须实测越界写不改变任意低槽）
+    trigger_recipe: |
+      1. 输入超出实现范围的 `vgein`/`complete` ID（如 `MAX+1`, `MAX*2+1`），确认未误完成/读取低号有效槽；
+      2. 置 `eidelivery/IE=0` 后注入中断源并观察输出线；
+      3. 在 FIFO 满边界及多中断文件（M/S）同拍并发写入 MSI，校验无丢事件且总线已应答写全部生效。
+    observation_points: |
+      各有效中断源/客户机的 pending/eip、claim/complete 返回值、输出 IRQ 电平以及总线写应答计数。
+    classic_pitfall: |
+      直接使用低 `log2(N)` 位截断导致 ID=N+1 误操作槽 1；或同拍 M/S 双写仅保留一路；或总线先回 OK 而满 FIFO 丢写。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V AIA / PLIC 规范约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；场景 {scenario}（ID={idx}）出现越界回绕/禁能泄漏/丢事件（{actual}）。
+      请确认补齐范围检查、使能门控与并发接收缓冲，或书面豁免 {id}。
+
+  - id: L-RVCSR-DELEG-01
+    pack: riscv-csr
+    version: "0.1.0"
+    title: medeleg/mideleg/hedeleg/hideleg 委派目标与不可委派位须合规
+    applies_when:
+      - 模块实现异常/中断委派（S/HS/VS 委派寄存器与路由）
+    statement: |
+      不可委派的异常/中断位（如 M 态 ecall、M 态中断）在委派 CSR 中须按规范保持只读为零；
+      异常/中断不得被委派至低于发生特权级的模式（如 S 态发生异常即使 `medeleg` 置位也须留在 M 态或 S 态合法目标）。
+    formal_hint: |
+      (trap_from_priv > target_deleg_priv) |-> (!delegates_down(trap))
+    exceptions_and_waivers:
+      - 仅支持 M 态且无 S/H 扩展的实现（标 NOT_APPLICABLE）
+    trigger_recipe: |
+      分别向 `medeleg`/`mideleg`/`hedeleg`/`hideleg` 写入全 1 核对保留/不可委派位；
+      然后在 M/S/HS/VS/U/VU 各特权级触发委派与非委派异常，核对最终陷入的目标特权级。
+    observation_points: |
+      委派 CSR 读回值、陷入目标特权级、以及对应 `mcause`/`scause`/`vscause`。
+    classic_pitfall: |
+      忘记禁止向下委派，导致 S 态或 HS 态异常错误陷入 VS 态或更低特权级。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V Privileged Spec 委派规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；委派场景 {scenario} 目标特权级错误（实测 {actual}，期望 {expected}）。
+      请确认修正委派合法掩码与特权判断，或书面豁免 {id}。
+
+  - id: L-RVCSR-INT-PRIO-01
+    pack: riscv-csr
+    version: "0.1.0"
+    title: 中断须满足全局/局部双重使能门控、规范优先级与 WFI 唤醒
+    applies_when:
+      - 模块汇总 `mip`/`mie`/`mstatus.MIE/SIE`、`hvip`/`vsip` 或实现 `WFI` 唤醒逻辑
+    statement: |
+      中断仅在全局与局部使能均满足规范（含特权级默认隐含使能：低特权下高特权全局使能恒视作打开）时触发；
+      多中断同拍 pending 且 enabled 时须按规范优先级选择；`WFI` 须在任意使能的挂起中断出现时唤醒（即使全局 `xIE=0`）。
+    formal_hint: |
+      (wfi_sleep && |(mip & mie)) |-> eventually(wfi_wakeup)
+    exceptions_and_waivers:
+      - 无中断控制器接入的纯译码单元
+    trigger_recipe: |
+      1. 分别切换全局 `MIE`/`SIE` 与低特权级状态，检查 M/S/VS 中断屏蔽与放行；
+      2. 同拍置起多源使能中断（MEI/MSI/MTI/SEI/SSI/STI），核对选中的优先级；
+      3. 在 `MIE=0`、`mie[i]=1` 下执行 `WFI` 并拉起 `mip[i]`，确认正常唤醒而不挂死。
+    observation_points: |
+      选中中断 cause、陷入特权级以及 `WFI` 退出拍点。
+    classic_pitfall: |
+      `WFI` 错误叠加了 `mstatus.MIE` 导致关中断时永不唤醒；或忽略高特权对低特权的隐含中断使能。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V Privileged Spec 中断优先级与 WFI
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；中断场景 {scenario} 门控/优先级/唤醒错误（{actual}）。
+      请确认对齐使能矩阵与 WFI 唤醒条件，或书面豁免 {id}。
+
+  - id: L-RVCSR-COUNTER-01
+    pack: riscv-csr
+    version: "0.1.0"
+    title: 性能计数器权限门控、抑制位与输出流水对齐须准确
+    applies_when:
+      - 模块实现 `mcycle`/`minstret`/`hpmcounter*`、`mcounteren`/`scounteren`/`mcountinhibit` 或性能信号导出
+    statement: |
+      低特权读取被 `mcounteren`/`scounteren` 禁用的计数器须触发 illegal/virtual 异常；
+      `mcountinhibit` 置位时对应计数器必须停止自增（但显式 CSR 写仍须生效）；
+      若实现 `Sscofpmf`/`Smcntrpmf`，多计数器同拍溢出时须正确置位各自 `OF` 并同步置起 `LCOFIP`，
+      清除最后一个 `OF` 后 `LCOFIP` 不得粘滞；RV32 双字读（高-低-高）须抗进位撕裂；延迟输出性能标志须与流水对齐。
+    formal_hint: |
+      (mcountinhibit[i] && !csr_write(ctr[i])) |=> $stable(ctr[i])
+    exceptions_and_waivers:
+      - 未实现的 `hpmcounter` 按规范固定只读 0
+    trigger_recipe: |
+      1. 关闭 `mcounteren`/`scounteren` 对应位后在 S/U/VS/VU 读取确认 trap；
+      2. 置位 `mcountinhibit` 后运行多拍指令确认冻结，同时测试软件显式写计数器生效；
+      3. 检查延迟输出类性能标志与退休拍点偏移。
+    observation_points: |
+      计数器前后读值、低特权读取 trap cause，以及延迟性能指示信号波形。
+    classic_pitfall: |
+      `mcountinhibit` 误阻塞了显式 CSR 写；或性能指示信号未对齐 3 拍输出流水产生错拍归因。
+    violation_severity_hint: medium
+    best_layer: ut
+    source_ref: RISC-V Privileged Spec 计数器规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；计数器 {ctr} 在 {scenario} 下权限/抑制/对齐错误（{actual}）。
+      请确认修复使能门控与流水对齐，或书面豁免 {id}。
+
+  - id: L-RVCSR-SIDE-EFFECT-01
+    pack: riscv-csr
+    version: "0.1.0"
+    title: CSRRS/CSRRC 在源寄存器为 x0 或 uimm=0 时不得触发写副作用
+    applies_when:
+      - 模块执行或译码 `CSRRW`/`CSRRS`/`CSRRC` 及立即数变体 CSR 指令
+    statement: |
+      按规范，`CSRRS`/`CSRRC` 当 `rs1==x0`（及 `CSRRSI`/`CSRRCI` 当 `uimm==0`）时为纯读操作，
+      **绝不得触发目标 CSR 的写入副作用**，且在只读 CSR 上执行纯读操作不得误报 illegal instruction。
+    formal_hint: |
+      ((is_csrrs || is_csrrc) && src_is_zero) |-> (!csr_write_side_effect)
+    exceptions_and_waivers:
+      - 明确标为“读即清/读触发”的特殊寄存器（须区分读副作用与写副作用）
+    trigger_recipe: |
+      对只读 CSR（如 `mvendorid`/`cycle`）与具写副作用的 CSR（如触发器/中断清除/状态汇总 CSR）
+      分别执行 `csrrs rd, csr, x0`、`csrrc rd, csr, x0`、`csrrsi rd, csr, 0`、`csrrci rd, csr, 0`，
+      验证无 illegal trap 且目标状态无写副作用；再用 `rs1!=x0` 作正对照。
+    observation_points: |
+      trap 标志、CSR 写使能信号，以及目标寄存器/副作用输出前后对比。
+    classic_pitfall: |
+      译码阶段仅按 opcode 置 `csr_wen=1` 而漏判 `rs1==x0`/`uimm==0`，导致读只读 CSR 误报异常或误清 W1C 位。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V Unprivileged Spec Zicsr
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；纯读指令 {op} 误触发写副作用或异常（{actual}）。
+      请确认补齐 `src!=0` 写门控，或书面豁免 {id}。
+
+  - id: L-RVCSR-FP-VEC-STATE-01
+    pack: riscv-csr
+    version: "0.1.0"
+    title: mstatus.FS/VS/SD 状态门控与脏态摘要须严格联动
+    applies_when:
+      - 模块管理 `mstatus.FS`/`VS`/`XS`/`SD` 并控制浮点/向量单元使能与上下文状态追踪
+    statement: |
+      当 `FS==Off`（或 `VS==Off`）时执行对应浮点/向量指令（含读/写 `fcsr`/`vtype` 等）必须报 illegal instruction 且不改变对应状态；
+      一旦合法写入改变了浮点/向量状态，对应状态位须升至 `Dirty` 且 `SD` 汇总位同步置 1。
+    formal_hint: |
+      (fs_is_off && fp_inst) |-> illegal_inst;
+      (sd == (fs_dirty || vs_dirty || xs_dirty))
+    exceptions_and_waivers:
+      - 未实现对应浮点或向量扩展（须确认相关位只读 0 且对应指令报 illegal）
+    trigger_recipe: |
+      在 `FS`/`VS` 分别设为 `Off`/`Initial`/`Clean`/`Dirty` 时执行 FP/Vec 读写与 CSR 操作，
+      核对异常触发与 `FS`/`VS`/`SD` 跃迁；并覆盖 `sstatus` 与 `mstatus` 别名一致性。
+    observation_points: |
+      `mstatus`/`sstatus` 中的 `FS`/`VS`/`SD` 字段以及 illegal instruction 标志。
+    classic_pitfall: |
+      `SD` 摘要漏算 `VS==Dirty`；或 `FS==Off` 时访问 `fflags`/`frm` 未报异常。
+    violation_severity_hint: medium
+    best_layer: ut
+    source_ref: RISC-V Privileged Spec FS/VS/SD 规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；FS/VS/SD 在 {scenario} 下状态联动或门控错误（{actual}）。
+      请确认修复摘要位与 Off 拦截，或书面豁免 {id}。
+
+  - id: L-RVCSR-GATE-SHADOW-01
+    pack: riscv-csr
+    version: "0.1.0"
+    title: 层级门控 CSR 禁存隐藏写复活且读回值须与内部派发一致
+    applies_when:
+      - 存在父子级使能门控 CSR（如 `*envcfg`、`*stateen*`、委派/状态控制位）或读回别名视图
+    statement: |
+      父级使能关闭期间对受控子位或被屏蔽字段的写入必须丢弃，重开父级后严禁复活关闭期间写入的值，
+      低特权写入被高特权屏蔽的状态使能位亦不得污染高特权后备寄存器；状态转移事件（如 `xRET`）
+      不得在门控关闭时无条件写回篡改受控状态；CSR 软件读回值必须与硬件实际派发值（如陷阱向量基址与模式）一致。
+    formal_hint: |
+      (!parent_en && child_write) |=> (on_reenable(parent_en) -> !revived_child_val);
+      (csr_read_val(mtvec) == dispatch_effective_val(mtvec))
+    exceptions_and_waivers:
+      - 规范明文定义某些影子位在禁用时仍可由 M 模式独立读写的寄存器（须引用具体条款）
+    trigger_recipe: |
+      1. 按“关父级→写子级全 1→读回→开父级→再读回”遍历全部层级门控 CSR（含虚拟态写被屏蔽 `*stateen`）；
+      2. 在门控关闭态交替执行 `xRET` 与控制位写入，检查未篡改受控位；
+      3. 向向量基址寄存器写入多种低位别名与模式，对比软件读回与实际陷入入口 PC。
+    observation_points: |
+      重开父级后的子级回读值、高特权态后备寄存器内容、以及陷阱跳转实际入口 PC。
+    classic_pitfall: |
+      仅在读多路选择器中屏蔽子位却把写入存进底层触发器；或 `xRET` 事件无条件拉高写使能误清受控状态位。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V 特权级层级门控 CSR 约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；CSR {csr} 在门控/别名场景 {scenario} 下出现复活或不一致（{actual}）。
+      请确认在写入口补齐门控并统一读回/派发来源，或书面豁免 {id}。
+
+  - id: L-RVCSR-INT-SAFE-01
+    pack: riscv-csr
+    version: "0.1.0"
+    title: 使能中断与 NMI 须及时接纳、撤销不降级且双陷入路由准确
+    applies_when:
+      - 提交级或 CSR 对可屏蔽中断、`xRET` 边界、NMI/RNMI 及 double trap 执行接纳与向量仲裁
+    statement: |
+      使能后的挂起中断（含写 `sip`/`mstatus`/`xRET` 后即时生效的中断）不得被提交门控或压缩缓冲无界推迟，
+      禁止放任大量年轻访存/CSR/配置指令先退休或在 `xRET` 后被同步异常抢占且丢失；NMI 在陷入前若撤销
+      不得误降级为普通中断，陷入完成后须清除有效态与 `NMIP`；double trap 须严格按 cause 选择入口向量。
+    formal_hint: |
+      (int_pending_and_enabled) |-> bounded_accept_before_unbounded_young_retire;
+      (rnmi_deasserted_pre_trap) |-> (!downgraded_to_std_int)
+    exceptions_and_waivers:
+      - 明确为不可中断的多微操作原子指令边界（须证明延迟有界且不丢事件）
+    trigger_recipe: |
+      1. 写挂起位或执行 `xRET` 瞬间令中断可接纳，紧跟 store、CSR 写与必错访存，测量接受延迟与抢占后中断保留；
+      2. 注入短脉冲 NMI 后撤销，检查未误降级为普通中断，并在处理返回后立刻触发常规陷入核对 `NMIP` 已清零；
+      3. 在虚拟态构造嵌套异常/中断触发 double trap，核对实际向量入口。
+    observation_points: |
+      中断接受前的退休指令数、trap cause 与向量 PC、`NMIP`/NMI 状态位复位情况。
+    classic_pitfall: |
+      为简化时序将整块多指令压缩槽位标为不可中断导致推迟上百条指令；或 NMI 退出漏清 `NMIP` 粘滞位。
+    violation_severity_hint: critical
+    best_layer: it
+    source_ref: RISC-V 中断及时性、RNMI 与双陷入规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；中断/NMI/双陷入场景 {scenario} 出现无界推迟、降级或错路由（{actual}）。
+      请确认修复提交门控与 NMI 状态清除，或书面豁免 {id}。
+
+  - id: L-RVCSR-XTVAL-SRC-01
+    pack: riscv-csr
+    version: "0.1.0"
+    title: 取指侧异常的 xtval 须源自取指地址而禁读数据异常地址源
+    applies_when:
+      - 核内同时汇总取指侧（含取指校验/硬件错）与数据访存侧异常并写入 `mtval`/`stval`
+    statement: |
+      任何取指侧异常（包括取指页错、访问错、校验/硬件错误）上报的 `xtval` 必须严格取自对应指令的
+      取指 PC 或故障取指半字地址源，严禁误复用数据访存异常地址寄存器导致地址来源串扰。
+    formal_hint: |
+      (is_fetch_exc) |-> (reported_xtval == fetch_fault_addr_src)
+    exceptions_and_waivers:
+      - 规范配置为对某类异常固定写 `xtval=0` 且已跨全路径核对一致
+    trigger_recipe: |
+      先执行一次数据访存异常使数据异常地址寄存器填入明显哨兵地址，随后触发取指侧异常（含硬件/校验错），
+      检查写入的 `mtval`/`stval` 是否精准匹配取指故障地址而非数据哨兵地址。
+    observation_points: |
+      取指异常 cause、写入的 `mtval`/`stval` 与前序数据异常哨兵地址对比。
+    classic_pitfall: |
+      异常处理统一在硬件错误分支读取数据访存异常地址寄存器，遗漏区分取指来源与访存来源。
+    violation_severity_hint: high
+    best_layer: it
+    source_ref: RISC-V 异常地址来源隔离约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；取指异常 {cause} 上报 xtval={actual}，误读了数据侧地址 {expected}。
+      请确认按异常来源选择地址寄存器，或书面豁免 {id}。
+
+  - id: L-RVCSR-PERF-ORDER-01
+    pack: riscv-csr
+    version: "0.1.0"
+    title: 退休计数器读保序、写后即读精确且特权过滤与延迟对齐
+    applies_when:
+      - 后端支持乱序 CSR 读、软件写 `minstret`/计数抑制、按特权级过滤计数或压缩提交槽位
+    statement: |
+      纯读 `minstret`/`instret` 必须对更老指令顺序化以反映精确退休数，软件写 `minstret` 后紧接读回不得多计 1；
+      `xRET` 及压缩槽位中先于异常指令退休的前序指令必须按指令执行时的来源特权级过滤计数；
+      标识性能计数器读的伴随控制信号须与乱序 CSR 读流水延迟同拍对齐。
+    formal_hint: |
+      (csrw_minstret_then_csrr) |-> (delta_exact_no_extra_inc);
+      (perf_rd_flag_delay == csr_rd_pipe_delay)
+    exceptions_and_waivers:
+      - 规范明文标注为非精确采样的辅助性能计数（须区分于架构 `minstret`）
+    trigger_recipe: |
+      1. 制造多条在途指令后立即 `csrr minstret`，以及紧邻 `csrw minstret` 后读回；
+      2. 在单模式计数过滤下执行 `mret`/`sret` 与含前序合法指令的压缩异常槽位；
+      3. 背靠背交错发射性能计数器读与普通 CSR 读，核对伴随标记拍点。
+    observation_points: |
+      `minstret` 前后差值、特权过滤计数增量以及伴随性能读标记与返回数据对齐波形。
+    classic_pitfall: |
+      遗漏将 `minstret` 加入顺序化读集合；在退休拍而非指令携带拍采样特权级；包装层漏打伴随信号流水拍。
+    violation_severity_hint: medium
+    best_layer: it
+    source_ref: RISC-V 退休计数器与特权过滤约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；计数器场景 {scenario} 出现多计/错模式/错拍（{actual}）。
+      请确认补齐顺序化、来源特权锁存与流水对齐，或书面豁免 {id}。
+
+  - id: L-RVCSR-STATEEN-01
+    pack: riscv-csr
+    version: "0.1.0"
+    title: Smstateen 层级状态使能级联屏蔽、异常 cause 精准且禁隐式泄漏
+    applies_when:
+      - 实现 `mstateen*`/`hstateen*`/`sstateen*`（`Smstateen`）扩展状态访问控制
+    statement: |
+      当父级 `mstateen`（或 `hstateen`）关闭某状态使能位时，下级对应位必须强制只读零；
+      低特权访问被屏蔽状态时须精准区分非法指令（`cause=2`）与虚拟态虚拟指令异常（`cause=22`），
+      且受禁指令不得通过隐式状态更新造成跨安全域侧信道或状态污染。
+    formal_hint: |
+      (!mstateen[b]) |-> (sstateen[b] == 0 && low_priv_access_traps_exact_cause)
+    exceptions_and_waivers:
+      - 未实现 `Smstateen` 的处理器（标 NOT_APPLICABLE）
+    trigger_recipe: |
+      在 M/HS/VS/U/VU 各特权级逐位切换 `mstateen`/`hstateen`/`sstateen`，执行受控 CSR 与扩展指令，
+      检查下级读回值、异常 cause（2 vs 22）及切回高特权后受控状态不变。
+    observation_points: |
+      各级 `*stateen*` 读回、异常 cause 及受保护扩展状态快照。
+    classic_pitfall: |
+      VS 态访问被 `hstateen` 屏蔽但 `mstateen` 开放的状态时误报非法指令（2）而非虚拟指令（22）。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V Smstateen 级联状态使能规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；stateen 位 {bit} 在特权 {priv} 下屏蔽或异常 cause 错误（{actual}）。
+      请确认对齐级联只读零与异常 cause 判据，或书面豁免 {id}。
+
+  - id: L-RVCSR-RNMI-DBL-01
+    pack: riscv-csr
+    version: "0.1.0"
+    title: Smrnmi 可恢复重入与 Smdbltrp 双陷入窗口状态原子无锁死
+    applies_when:
+      - 实现 `Smrnmi`（`mnepc`/`mncause`/`mnstatus`/`mnret`）或 `Smdbltrp`（双陷入与严重错误）
+    statement: |
+      RNMI 在常规异常/中断同拍抵达或与 `mnret` 竞争时，`mnepc`/`mncause`/`mnstatus` 更新必须原子自洽，
+      严禁丢失陷入或污染被中断上下文；在陷入入口尚未完成状态切换的双陷入窗口触发同步异常时，
+      须严格遵循双陷入转移与可选调试模式路由，不得产生不可恢复死锁。
+    formal_hint: |
+      (rnmi_and_std_trap_same_cycle) |-> atomic_rnmi_csr_update;
+      (trap_while_dt_armed) |-> double_trap_or_debug_entry
+    exceptions_and_waivers:
+      - 未实现 `Smrnmi` 与 `Smdbltrp` 的实现（标 NOT_APPLICABLE）
+    trigger_recipe: |
+      在常规异常、中断与 `mnret` 边界同拍注入 RNMI（及嵌套第二次 RNMI）；
+      在刚入陷入尚未清状态位窗口故意触发同步异常检验双陷入与可选调试进入行为。
+    observation_points: |
+      `mnepc`/`mncause`/`mnstatus`、`MDT`/`SDT` 位、目标特权级、入口向量 PC 与调试 halt 响应。
+    classic_pitfall: |
+      常规异常先改写了共享暂存状态而 RNMI 未完整原子接管，导致 `mnret` 返回错误特权或错误 PC。
+    violation_severity_hint: critical
+    best_layer: formal
+    source_ref: RISC-V Smrnmi 与 Smdbltrp 规范约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；RNMI/双陷入场景 {scenario} 状态错乱或死锁（{actual}）。
+      请确认补齐原子捕获与双陷入转移门控，或书面豁免 {id}。
+
+  - id: L-RVCSR-CSRW-OF-INHIBIT-01
+    pack: riscv-csr
+    version: "0.1.0"
+    title: 计数器溢出、软件写与抑制/过滤位同拍更新禁伪 OF 或漏计
+    applies_when:
+      - 模块实现可写性能计数器、溢出位（`OF`）与特权模式过滤位（`MINH`/`SINH`/`UINH`/`VSINH`/`VUINH`）
+    statement: |
+      计数器临近全 1 溢出边界时，若同拍发生软件写计数器、置位 `mcountinhibit` 或改写过滤位，
+      硬件须严格按优先级裁决更新，严禁因改写过滤位而误产生虚假 `OF` 中断脉冲或丢弃已发生合法计数事件。
+    formal_hint: |
+      (filter_cfg_write_only && !counter_wrapped) |=> (!$rose(mhpmevent_of))
+    exceptions_and_waivers:
+      - 无溢出标志且无过滤位的基础固定计数器
+    trigger_recipe: |
+      将计数器预设为 `MAX` 与 `MAX-1`，在递增拍精确同拍交错执行 `csrw counter`、`mcountinhibit` 翻转
+      以及特权过滤位修改，检验 `OF`、`LCOFIP` 与最终计数值一致性。
+    observation_points: |
+      计数器数值、`mhpmevent.OF`、`mip.LCOFIP` 与中断触发边沿。
+    classic_pitfall: |
+      更改模式过滤位时触发事件边沿毛刺，导致计数值未变却误置 `OF` 并拉起中断。
+    violation_severity_hint: medium
+    best_layer: ut
+    source_ref: RISC-V Sscofpmf/Smcntrpmf 边界优先级约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；溢出边界并发 {scenario} 误置 OF 或优先序错（{actual}）。
+      请确认理顺写/抑制/递增/溢出优先级，或书面豁免 {id}。

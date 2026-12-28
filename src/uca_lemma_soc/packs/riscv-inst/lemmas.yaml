@@ -1,0 +1,360 @@
+# RISC-V Instruction Fetch / Decode / Branch / RVV-vill / x0 Constraint Lemmas (riscv-inst@0.1.0)
+# Distilled from public RISC-V Unprivileged, C, and V specifications (original wording, no verbatim copy).
+
+lemmas:
+  - id: L-RVINST-CROSS-BOUND-01
+    pack: riscv-inst
+    version: "0.1.0"
+    title: 跨缓存行/跨页 32 位指令须完整拼装且单半字故障精准归因
+    applies_when:
+      - 前端取指或译码支持 `C` 压缩扩展（16/32 位混排及跨 cacheline/跨页拼装）
+    statement: |
+      跨缓存行或跨页边界的 32 位指令在尚未收齐高半字前，绝不得把低半字误送去译码成独立跳转/异常或误改预测栈；
+      若仅高半字或低半字触发取指故障（IPF/IAF/IGPF），异常归因与 `xtval` 必须精准指向发生故障的半字，不误伤无错前序指令。
+    formal_hint: |
+      (cross_bound_32b && !second_half_ready) |-> (!decoded_as_inst(first_half))
+    exceptions_and_waivers:
+      - 不支持 16 位压缩扩展、仅固定 32 位对齐取指的实现（标 NOT_APPLICABLE）
+    trigger_recipe: |
+      1. 在缓存行末尾与页末偏移放置 32 位指令（覆盖 JAL/JALR/普通指令），先仅返回低半字或仅令高半字触发故障；
+      2. 核对译码结果、异常归属指令、以及 `xtval`（`pc` vs `pc+2`）。
+    observation_points: |
+      发射至译码/IBuffer 的指令有效位、编码、PC、`exceptionVec`、`isCrossPage` 与 `xtval`。
+    classic_pitfall: |
+      Uncache 或跨边界页末 32 位 JALR 仅用低半字译码触发错误属性及预测栈重发；或两半字异常统一归到行首指令。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V C 扩展与跨页异常规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；跨界指令 {case} 解码或故障归因错误（{actual}）。
+      请确认修复拼装门控与半字故障归因，或书面豁免 {id}。
+
+  - id: L-RVINST-ILLEGAL-ENC-01
+    pack: riscv-inst
+    version: "0.1.0"
+    title: 保留/未实现与禁用扩展编码须稳定报非法指令且无副作用
+    applies_when:
+      - 模块负责指令译码或合法性检查
+    statement: |
+      规范定义的保留编码（含压缩 `0x0000` 与各扩展禁用态指令、非法 `funct`/`rd`/`rs` 组合）必须触发 illegal/virtual instruction 异常，
+      不得被通配分支吞掉当成 NOP 执行或污染寄存器/CSR/预测状态。
+    formal_hint: |
+      (is_reserved_or_disabled_enc(inst)) |-> (illegal_or_virtual_exc && !arch_side_effect)
+    exceptions_and_waivers:
+      - 规范明文定义作为 HINT（允许当 NOP）的特定编码（须与非法编码区分开核对）
+    trigger_recipe: |
+      遍历全 0、`0xFFFF`、保留 opcode、禁用扩展编码、非法 CSR/FP/RVV 字段组合，
+      确认均触发正确异常且 `xtval` 按配置记录指令编码或 0、不修改架构状态。
+    observation_points: |
+      译码输出 `illegal`/`virtual` 标志、写使能抑制、以及异常路径后的架构状态。
+    classic_pitfall: |
+      译码 default 分支静默放行未识别编码；或把 `HINT` 编码误报非法指令。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V Unprivileged Spec 编码空间规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；编码 {enc} 未报正确异常或产生副作用（{actual}）。
+      请确认收紧译码合法条件与副作用门控，或书面豁免 {id}。
+
+  - id: L-RVINST-BRANCH-EPC-01
+    pack: riscv-inst
+    version: "0.1.0"
+    title: 分支/JALR 目标对齐清零且重定向/异常 PC 保持全宽无截断
+    applies_when:
+      - 模块计算分支/跳转目标、校验取指目标地址或输出重定向 PC/`epc`
+    statement: |
+      `JALR` 计算的目标地址必须将最低 bit 0 强制清零；不支持压缩扩展时非 4 字节对齐跳转目标须准确上报指令地址不对齐异常；
+      所有重定向与异常 PC 在跨地址半区或带后端取指错时均不得截断高位或错拼守卫位。
+    formal_hint: |
+      (jalr_fire) |-> (target[0] == 0);
+      (branch_or_exc_redirect) |-> full_width_pc_preserved
+    exceptions_and_waivers:
+      - 不涉及跳转计算或 PC 传递的纯算术子单元
+    trigger_recipe: |
+      1. 用 `rs1 + imm` 最低位为 1 的 `JALR` 检查 `target[0]==0` 与返回地址 `pc+2/pc+4`；
+      2. 在地址空间高半区与守卫位翻转边界测试跳转/预测对比及后端取指异常 `epc`。
+    observation_points: |
+      跳转目标全宽位、链接寄存器写入值、不对齐异常标志以及重定向/异常 PC。
+    classic_pitfall: |
+      拼接目标高位时沿用错误的源 PC 守卫位引发误 IPF；或硬编码取指错为 false 导致 `epc` 高位截零。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V Unprivileged Spec 控制转移规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；跳转/异常场景 {scenario} 目标或 PC 失真（{actual}）。
+      请确认修复最低位清零与全宽 PC 传递，或书面豁免 {id}。
+
+  - id: L-RVINST-REDIRECT-KILL-01
+    pack: riscv-inst
+    version: "0.1.0"
+    title: 冲刷/重定向后年轻指令与预测更新不得逃逸产生副作用
+    applies_when:
+      - 模块包含多级前端/执行流水线、IBuffer、预测器或无 flush 管道级并接收 `redirect`/`flush`
+    statement: |
+      当重定向/冲刷窗口生效时，所有比重定向源更年轻的在途指令与延迟队列项不得继续入队退休、更新架构寄存器、
+      也不得在预测器/返回栈关闭或冲刷后继续污染状态（确保多级管道深度与外部重定向窗口匹配）。
+    formal_hint: |
+      (younger_than_redirect) |=> (!retire && !arch_write && !escaped_pipe_commit)
+    exceptions_and_waivers:
+      - 明确允许非架构性预测表保留无害猜测更新且已证实不影响正确性（须附契约证据）
+    trigger_recipe: |
+      在管道每级（含最末级与旁路/IBuffer 槽）满载年轻指令时施加重定向/冲刷，
+      同时验证关闭预测使能（如 `enable=0`）时推测输入不修改内部栈/指针，观测完整管道深度 + 2 拍。
+    observation_points: |
+      出口 valid、入队/写回/退休使能、以及预测器/栈指针前后快照对比。
+    classic_pitfall: |
+      子模块管道级数大于外部重定向监听窗口（无 flush 管道级逃逸）；或 `enable=0` 时仍更新返回栈指针。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V 推测执行与冲刷隔离约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；冲刷/禁用场景 {scenario} 仍有年轻指令或状态逃逸（{actual}）。
+      请确认补齐全级冲刷与使能门控，或书面豁免 {id}。
+
+  - id: L-RVINST-RVV-VILL-01
+    pack: riscv-inst
+    version: "0.1.0"
+    title: vset* 非法配置置 vill=1 时须清零其余 vtype 位且后续向量指令必 trap
+    applies_when:
+      - 模块译码、缓冲或执行 RISC-V 向量扩展（`RVV` `vtype`/`vill`/`vma`/`vta`/`vsew`/`vlmul`）
+    statement: |
+      按 RVV 规范，当 `vset*` 配置不受支持导致 `vill=1` 时，`vtype` 其余字段（`vma`/`vta`/`vsew`/`vlmul` 等）必须清零；
+      处于 `vill=1` 状态时执行依赖 `vtype` 的向量算术/访存指令必须报 illegal instruction 且不改变向量寄存器。
+    formal_hint: |
+      (vtype_vill == 1) |-> (vtype_other_fields == 0)
+    exceptions_and_waivers:
+      - 未实现 RVV 向量扩展（标 NOT_APPLICABLE）
+    trigger_recipe: |
+      先配置合法非零 `vma=1, vta=1, vsew!=0`，再执行非法 `vsetvli` 触发 `vill=1`（覆盖跨 IBuffer 传递的 corrected-vill 路径），
+      检查 `vtype` 其余位是否全部归零，再尝试执行向量指令验证报 illegal instruction。
+    observation_points: |
+      `vtype` 全部字段、`vl`、以及后续向量指令的 illegal 异常与寄存器保护。
+    classic_pitfall: |
+      在预译码/缓冲修正 `vill=1` 路径时未同步清零 `vma`/`vta`/`vsew` 字段导致下游误用残值。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V V 扩展 vtype/vill 规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；`vill=1` 场景下保留了非零 vtype 位或漏报异常（{actual}）。
+      请确认在置 `vill=1` 时同步清零其余字段，或书面豁免 {id}。
+
+  - id: L-RVINST-REG-X0-01
+    pack: riscv-inst
+    version: "0.1.0"
+    title: x0 恒为零且无权限/异常指令不得提前写目标寄存器
+    applies_when:
+      - 模块读写通用整数寄存器堆、执行写回仲裁或旁路前递
+    statement: |
+      `x0`（寄存器索引 0）任何时候读回必须恒为 0，向 `x0` 写入不得产生可见值变化（也不得通过旁路网络把非零值前递给后续指令）；
+      任一触发异常或被取消的指令不得修改其目标寄存器 `rd`。
+    formal_hint: |
+      (read_rs == 0) |-> (read_data == 0);
+      (inst_traps && rd != 0) |=> $stable(reg[rd])
+    exceptions_and_waivers:
+      - 无通用寄存器读写的纯控制子模块
+    trigger_recipe: |
+      执行向 `x0` 写非零值的指令并在下一拍立即（含前递窗口）读 `x0`；
+      执行同时写非零 `rd` 且触发异常的指令（如访存异常/CSR 异常），核对 `rd` 保持原值。
+    observation_points: |
+      写回/前递总线针对 `rd==0` 的数值与使能、以及异常前后目标寄存器快照。
+    classic_pitfall: |
+      寄存器堆本体硬连 `x0=0` 但前递 bypass 网络漏判 `rd!=0`，把非零值前递给紧跟的消费者指令。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V Unprivileged Spec x0 硬连规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；场景 {scenario} 下读得非零 x0 或异常污染了 rd（{actual}）。
+      请确认补齐 `rd!=0` 与 `!trap` 门控，或书面豁免 {id}。
+
+  - id: L-RVINST-HINT-RVC-01
+    pack: riscv-inst
+    version: "0.1.0"
+    title: 规范 HINT/MOP/压缩预取编码须合法译码且禁误融合为 ALU
+    applies_when:
+      - 译码器处理 `HINT`、`Zimop`/`Zcmop`、`Zicbop` 或压缩扩展 `C` 预留为提示的合法编码
+    statement: |
+      规范明确定义为 `HINT`/`MOP`/提示的合法编码（包括 `rd=x0` 或特定压缩形式）必须合法退休且无架构副作用，
+      严禁误报非法指令异常，亦严禁在指令融合通路中被误识别为普通 ALU 操作吞没或篡改相邻指令语义。
+    formal_hint: |
+      (is_spec_hint_or_mop(inst)) |-> (!illegal_exc && !arch_side_effect && !wrong_alu_fusion)
+    exceptions_and_waivers:
+      - 未实现可选 `Zimop`/`Zcmop` 扩展且按规范明确应报非法指令的编码
+    trigger_recipe: |
+      遍历标准 32 位与 16 位 `HINT`/预取/`MOP` 编码（含紧邻可融合算术指令前后摆放），
+      验证零异常、零寄存器/内存变化且相邻指令结果完全正确。
+    observation_points: |
+      译码合法/非法标志、融合匹配输出、目标寄存器与 PC 推进。
+    classic_pitfall: |
+      将 `rd=x0` 合法提示编码误当保留非法指令拦截，或融合规则漏判 HINT 操作数条件误合并进算术指令。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V HINT/MOP 与融合安全约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；提示编码 {enc} 被误报非法或误融合（{actual}）。
+      请确认修复译码与融合排除条件，或书面豁免 {id}。
+
+  - id: L-RVINST-FETCH-BOUND-ATTR-01
+    pack: riscv-inst
+    version: "0.1.0"
+    title: 混合缓存属性跨界取指须逐段合规且按指令末字节查规范性
+    applies_when:
+      - 前端取指跨越可缓存/非缓存边界、处理残留半字拼接或执行虚拟地址 canonicality 检查
+    statement: |
+      取指块跨越可缓存与非缓存/IO 边界时须逐段遵守各页属性且残留半字不得错拼成错误指令或遗失；
+      指令地址规范性（canonicality）判定必须基于当前指令真实末字节地址，严禁无条件用 `pc+4` 误判 16 位压缩指令越界。
+    formal_hint: |
+      (is_rvc_16b(inst)) |-> (canon_checked_at(pc + 1) && !false_fault_at(pc + 3));
+      (mixed_cacheable_nc_fetch) |-> (per_segment_attr_preserved && residual_half_intact)
+    exceptions_and_waivers:
+      - 不支持压缩扩展或不支持跨缓存属性边界单次取指的实现
+    trigger_recipe: |
+      1. 在可缓存页末尾紧邻非缓存页边界放置 16 位压缩指令与跨界 32 位指令，观测取指属性、拼接结果与异常；
+      2. 在规范地址上限最后 2 字节放置合法压缩指令，核验未因误算 `pc+4` 报假页错。
+    observation_points: |
+      各半字取指属性、拼装输出指令编码、以及 canonicality 异常触发位置与 `xtval`。
+    classic_pitfall: |
+      边界检查固定使用 `pc+4` 误把处于最高规范半字处的合法 16 位指令判为非规范页错。
+    violation_severity_hint: high
+    best_layer: it
+    source_ref: RISC-V 取指属性边界与规范性约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；边界取指场景 {scenario} 出现属性混淆/错拼或假越界（{actual}）。
+      请确认按真实指令长度与分段属性检查，或书面豁免 {id}。
+
+  - id: L-RVINST-CFI-PRED-CHK-01
+    pack: riscv-inst
+    version: "0.1.0"
+    title: 控制流预测核验须比对完整元组而非单一跳转位或低位地址
+    applies_when:
+      - 前端或后端对分支/跳转预测结果与真实译码/执行结果执行核验及重定向
+    statement: |
+      控制流预测核验必须联合比对完整预测元组 `(指令槽索引/位置, 是否跳转 taken, 目标地址 target, 异常 fault)`，
+      严禁因 `taken` 相同但目标地址/槽位索引/异常标志不同而漏发重定向，也不得误漏高半区目标位。
+    formal_hint: |
+      (pred_tuple != actual_tuple) |-> redirect_triggered
+    exceptions_and_waivers:
+      - 无分支预测器的顺序直通取指前端（标 NOT_APPLICABLE）
+    trigger_recipe: |
+      逐一单独制造四类单字段失配：同 taken 异 target（含仅高位不同）、同 target 异 slot 索引、
+      同跳转但发生取指 fault、误预测非跳转指令为跳转，验证均精确触发重定向并纠正 PC。
+    observation_points: |
+      预测元组、实际元组、核验失配标志及最终重定向 PC 与流水冲刷。
+    classic_pitfall: |
+      仅比较 `taken` 方向或低位 target，导致间接跳转错目标或故障边界未能及时冲刷重定向。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: 控制流预测核验完整性约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；预测元组失配 {mismatch_field} 时未触发正确重定向（{actual}）。
+      请确认补齐完整四元组比对，或书面豁免 {id}。
+
+  - id: L-RVINST-RAS-SPEC-01
+    pack: riscv-inst
+    version: "0.1.0"
+    title: 返回地址栈须精确处理 PopAndPush、延迟恢复 PC 及 tag 剥离
+    applies_when:
+      - 前端实现推测式返回地址栈（RAS）并支持协同调用-返回（coroutine/PopAndPush）及模式切换
+    statement: |
+      同时具备返回与调用语义的指令（PopAndPush）必须原子完成弹栈与新返回地址压栈且维持栈指针守恒；
+      延迟冲刷/恢复路径须使用被冲刷指令真实的恢复 PC 来源（非错位旧预测值）；跨特权/指针掩码模式切换时，
+      返回地址或比对目标须按规范剥离无效高位 tag 防止错配重定向风暴。
+    formal_hint: |
+      (is_pop_and_push) |-> (pop_then_push_atomic && sp_net_delta == 0)
+    exceptions_and_waivers:
+      - 未实现 RAS 的前端（标 NOT_APPLICABLE）
+    trigger_recipe: |
+      1. 构造 `JALR rd=ra, rs1=t0`（PopAndPush）连串嵌套及紧随其后的分支误预测恢复，核对栈顶与 SP 深度；
+      2. 在开启指针掩码或模式切换前后执行调用/返回，检查未因残留 tag 导致预测错配。
+    observation_points: |
+      RAS 栈指针/顶项、PopAndPush 后下一返回预测地址及冲刷恢复 PC。
+    classic_pitfall: |
+      PopAndPush 按顺序双倍移动指针或漏写新返回地址；延迟恢复引用了已被新块覆写的预测 PC 槽。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: 返回地址栈推测恢复与模式隔离约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；RAS 场景 {scenario} 出现指针失衡/错恢复 PC/tag 错配（{actual}）。
+      请确认修复原子操作与恢复 PC 来源，或书面豁免 {id}。
+
+  - id: L-RVINST-ZCMP-FAULT-01
+    pack: riscv-inst
+    version: "0.1.0"
+    title: Zcmp 多微操作推弹栈中途异常归因准确且双寄存器移动无冒险
+    applies_when:
+      - 实现 `Zcmp`/`Zcb`（`cm.push`/`cm.pop*`/`cm.mvsa01`/`cm.mva01s`）
+    statement: |
+      `cm.push`/`cm.pop*` 序列在中途任意一拍发生访存异常时，`epc` 必须指向该压缩指令本身、`xtval` 指向精确故障地址
+      且严禁篡改目标寄存器列表外的寄存器；`cm.mvsa01`/`cm.mva01s` 必须正确处理多端口并发读写旁路及保留非法编码拦截。
+    formal_hint: |
+      (zcmp_mid_fault(k)) |-> (epc == inst_pc && xtval == fault_va(k) && outside_reg_list_unchanged)
+    exceptions_and_waivers:
+      - 未实现 `Zcmp`/`Zcb` 扩展（标 NOT_APPLICABLE）
+    trigger_recipe: |
+      对最小/最大寄存器列表在首拍、中拍、末拍分别布置页错/访问错并验证 `epc`/`xtval`/寄存器边界；
+      背靠背执行 `cm.mvsa01`/`cm.mva01s` 及其消费指令并扫描保留编码。
+    observation_points: |
+      `epc`/`xtval`、`sp` 与列表内外寄存器快照、旁路数据及非法编码异常标志。
+    classic_pitfall: |
+      中途异常把 `epc` 偏移误增 2；或 `cm.mvsa01` 漏检紧邻双读口 RAW 旁路与非法重叠组合。
+    violation_severity_hint: high
+    best_layer: it
+    source_ref: RISC-V Zcmp/Zcb 压缩序列与双移动约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；Zcmp 场景 {scenario} 异常归因或旁路错误（{actual}）。
+      请确认修复微操作序列异常回写与多端口旁路，或书面豁免 {id}。
+
+  - id: L-RVINST-ZFA-CONST-01
+    pack: riscv-inst
+    version: "0.1.0"
+    title: Zfa fli 常量表位精确、fminm/fmaxm 遵循 NaN 语义且 frnd 舍入合规
+    applies_when:
+      - 实现 `Zfa` 浮点附加指令（`fli`、`fminm`/`fmaxm`、`fround`/`froundnx` 等）
+    statement: |
+      `fli` 全部 32 项编码常量在所支持各精度下必须位精确；`fminm`/`fmaxm` 遇到任一 NaN 操作数须按 IEEE 754-2019
+      返回规范 NaN（区别于旧 `fmin`/`fmax`），并精确处理 `+0.0` 与 `-0.0` 符号位；`fround*` 须正确遵守静态/动态舍入模式。
+    formal_hint: |
+      (is_fminm_or_fmaxm && (is_nan(a) || is_nan(b))) |-> is_canonical_nan(res)
+    exceptions_and_waivers:
+      - 未实现 `Zfa` 扩展（标 NOT_APPLICABLE）
+    trigger_recipe: |
+      遍历 `fli` 全部 32 编码 × 支持精度；对 `fminm`/`fmaxm` 覆盖 sNaN/qNaN/数字/`+0.0`/`-0.0` 全组合；
+      对 `fround`/`froundnx` 在全部舍入模式下测 `.5` 半数点与超整数范围值。
+    observation_points: |
+      目的浮点寄存器完整位模式（含 NaN-boxing）与 `fflags` 异常标志增量。
+    classic_pitfall: |
+      直接复用旧 `fmin`/`fmax` 逻辑实现 `fminm`/`fmaxm` 导致单 NaN 时错返数字操作数。
+    violation_severity_hint: medium
+    best_layer: ut
+    source_ref: RISC-V Zfa 扩展常量与最值语义约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；Zfa 指令 {op} 结果或标志错误（{actual}，期望 {expected}）。
+      请确认核对常量表与 IEEE 754-2019 NaN 传播规则，或书面豁免 {id}。
+
+  - id: L-RVINST-M-DIV-W-01
+    pack: riscv-inst
+    version: "0.1.0"
+    title: M 扩展除零/有符号溢出禁陷入且 RV64 *W 字操作严格符号扩展
+    applies_when:
+      - 执行 `M` 扩展整数除余（`DIV`/`DIVU`/`REM`/`REMU` 及 `*W`）或 RV64 32 位 `*W` 字指令
+    statement: |
+      按官方规范，除数为 0 时绝不得触发异常：`DIVU`/`DIVUW` 返回全 1（`2^L-1`）、`DIV`/`DIVW` 返回 `-1`、
+      `REM`/`REMU`/`REMW`/`REMUW` 返回被除数；有符号最小负数 `-2^(L-1)` 除以 `-1` 时同样禁陷入，
+      商返回 `-2^(L-1)`、余数返回 0；RV64 下所有 `*W` 指令必须按低 32 位结果的 bit 31 符号扩展至 64 位。
+    formal_hint: |
+      (divisor == 0) |-> (!trap && divu_all_ones && div_neg_one && rem_eq_dividend);
+      (is_rv64_w_op) |-> (rd[63:32] == {32{rd[31]}})
+    exceptions_and_waivers:
+      - 未实现 `M` 扩展或纯 RV32 无 `*W` 指令（仅核对适用子项）
+    trigger_recipe: |
+      遍历 `x / 0`、`x % 0`（含正/负/0/极值）、`INT_MIN / -1`、`INT_MIN % -1`（同时测 32/64 位与紧邻冲刷），
+      以及全部 RV64 `*W` 指令低 32 位最高位为 1 的输入（含高位脏非零源寄存器）。
+    observation_points: |
+      零异常标志、64/32 位商余全宽结果及 `*W` 指令高 32 位符号扩展。
+    classic_pitfall: |
+      把除零或有符号溢出误报 trap；或 RV64 `DIVW`/`REMUW` 忘记对低 32 位结果做符号扩展（错做零扩展或透传高位）。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V Unprivileged Spec M 扩展除零/溢出与 RV64 *W 规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；指令 {op}（a={a}, b={b}）结果={actual}，期望 {expected}。
+      请确认对齐规范特殊返回值与 32 位符号扩展，或书面豁免 {id}。

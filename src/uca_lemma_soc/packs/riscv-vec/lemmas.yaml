@@ -1,0 +1,320 @@
+# RISC-V Vector Extension (RVV) Constraint Lemmas (riscv-vec@0.1.0)
+# Distilled from public RISC-V Vector specifications and general vector verification experience (original wording, no verbatim copy).
+
+lemmas:
+  - id: L-RVVEC-VSET-ORDER-01
+    pack: riscv-vec
+    version: "0.1.0"
+    title: vset* 边界合法性与乱序/推测配置版本隔离
+    applies_when:
+      - 模块译码、重命名、提交或执行 `vsetvli`/`vsetivli`/`vsetvl` 及 `vtype`/`vl`/`vstart` 读写
+    statement: |
+      当 `AVL=0` 且 `VLMAX` 合法变化时不得误置 `vill`；保持 `vl` 不变（`rs1=x0, rd=x0`）且 `SEW/LMUL` 比值变化时必须置 `vill`；
+      任意在途年轻配置指令不得覆写更老未提交指令可见的 `vtype`/`vl`，`vtype`/`vstart` 更新与后续向量或 CSR 读之间必须保序或显式重取指冲刷，
+      且冲刷后译码锁存不得残留旧 `vtype`。
+    formal_hint: |
+      (keep_vl && sew_lmul_ratio_changed) |-> (vtype_vill == 1);
+      (spec_young_vset_inflight) |-> (!overwrites_older_visible_vtype)
+    exceptions_and_waivers:
+      - 顺序单发射且无推测 `vtype` 缓冲的实现（仍须校验 `AVL=0` 与 keep-`vl` 边界）
+    trigger_recipe: |
+      1. 连续执行 `vsetivli AVL=0` 跨 `SEW/LMUL` 切换，以及 keep-`vl`（`x0,x0`）改比值；
+      2. 构造旧/新两条 `vsetvl` 乱序完成、`vset*` 紧接 `csrr vtype` 与向量算术、写非零 `vstart` 后立刻执行向量指令，以及重定向后新指令。
+    observation_points: |
+      `vtype`/`vill`/`vl`/`vstart` 值、乱序完成顺序、后续向量指令可见配置与冲刷后首条译码状态。
+    classic_pitfall: |
+      仅用单个无标签全局寄存器暂存推测 `vtype`；或仅在 `vtype` 改变时冲刷而漏掉 `vstart` 写，或混淆 `keepVl` 与 `AVL=0` 条件。
+    violation_severity_hint: high
+    best_layer: it
+    source_ref: RISC-V V 扩展配置与推测隔离约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；vset/vstart 场景 {scenario} 出现误置 vill 或配置串扰（{actual}）。
+      请确认补齐配置版本隔离与边界条件，或书面豁免 {id}。
+
+  - id: L-RVVEC-OVERLAP-EMUL-01
+    pack: riscv-vec
+    version: "0.1.0"
+    title: 向量寄存器组越界、分段/索引 EMUL 与不同 EEW 重叠合法性
+    applies_when:
+      - 译码器或异常逻辑检查 RVV 算术、加宽/缩窄及分段/索引访存编码合法性
+    statement: |
+      分段访存须按数据寄存器组 `vd/vs3 + EMUL_data * NFIELDS <= 32` 判定越界，而索引寄存器组仅按自身 `EMUL_index`
+      对齐与越界（严禁乘以 `NFIELDS`）；不同 EEW 的目的/源或源/源寄存器组存在规范禁止的重叠编码时必须稳定报非法指令，
+      规范允许的合法编码（含特殊 `SEW`/子集）不得误报。
+    formal_hint: |
+      (is_indexed_seg) |-> (idx_emul_checked_without_nfields);
+      (forbidden_eew_overlap) |-> illegal_inst
+    exceptions_and_waivers:
+      - 不支持分段或加宽/缩窄指令的精简 RVV 子集（须仍校验非法编码报错）
+    trigger_recipe: |
+      扫描 `NFIELDS∈{2..8}`、`vd=31`、索引分段 `EMUL_index * NFIELDS > 8` 但 `EMUL_data * NFIELDS <= 8` 的合法组合，
+      以及加宽/缩窄/转换指令的全部源/源与源/目的部分重叠编码。
+    observation_points: |
+      合法/非法指令异常标志、对齐检查结果与无副作用寄存器快照。
+    classic_pitfall: |
+      统一以 `EMUL * NFIELDS` 校验全部操作数误拦合法索引分段；或只查目的与源重叠而漏查两源寄存器间不同 EEW 重叠。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V V 扩展寄存器对齐与重叠规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；编码/EMUL 组合 {case} 漏报或误报非法指令（{actual}）。
+      请确认区分数据/索引 EMUL 并补齐源间重叠检查，或书面豁免 {id}。
+
+  - id: L-RVVEC-WIDEN-SCALE-01
+    pack: riscv-vec
+    version: "0.1.0"
+    title: 加宽运算精度、宽寄存器组索引与标量-向量源交互完整性
+    applies_when:
+      - 向量执行单元支持加宽整数/浮点运算（`2*SEW`/`2*LMUL`）、`.vx`/`.vf` 或 `vmv.x.s`/`vmv.v.x`
+    statement: |
+      加宽运算必须按目标 `2*SEW` 精度完成计算并准确索引 `2*LMUL` 宽操作数寄存器组，严禁以源精度计算后打包填入宽通道；
+      `.vx` 与 `vmv.v.x` 必须完整接收标量整数操作数（含 `x0` 恒零且不挂死流水）；`vmv.x.s` 在 `SEW=XLEN` 等全部支持位宽下输出精确元素 0。
+    formal_hint: |
+      (is_widening_op) |-> (computed_at_2x_sew && indexed_at_2x_lmul);
+      (is_vx_op && rs1 == 0) |-> (uses_zero_and_completes)
+    exceptions_and_waivers:
+      - 不支持加宽或 `SEW=XLEN` 的精简 RVV 子集（标明配置边界）
+    trigger_recipe: |
+      1. 对 `SEW=8/16/32` 加宽乘加与浮点加减注入需超源精度表达的输入并覆盖 `LMUL=1/2/4`；
+      2. 遍历 `.vx` 的 `rs1=x0` 与背靠背非零 GPR RAW；测试 `SEW=XLEN` 下非零与全 1 高位的 `vmv.x.s`。
+    observation_points: |
+      宽目的寄存器组全部元素、标量写回结果、流水完成拍点与是否挂死。
+    classic_pitfall: |
+      将窄通道结果直接拼入宽通道；把 `rs1=x0` 误编码为等待无源导致挂死；按窄 `SEW<XLEN` 分支截断 `SEW=XLEN`。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V V 扩展加宽与标量-向量交互规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；加宽/标量场景 {scenario} 结果错误或挂死（{actual}，期望 {expected}）。
+      请确认修复目标精度计算、宽组索引与 `x0` 就绪逻辑，或书面豁免 {id}。
+
+  - id: L-RVVEC-MASK-RED-01
+    pack: riscv-vec
+    version: "0.1.0"
+    title: 向量掩码选择、浮点比较掩码与归约元素 0 提交隔离
+    applies_when:
+      - 模块执行掩码合并/比较（如 `vmerge`/`vmf*`）或向量整数/浮点归约指令
+    statement: |
+      掩码选择（如 `vmerge`）在掩码位为 0 时必须选取规范指定的另一源操作数而非保留旧目的值；
+      浮点比较活跃元素必须正确写入目的掩码位；归约操作在 `vm=0/1`、部分掩码、单元素寄存器组及背靠背事务下
+      须仅依赖本事务活跃元素与初始标量值，最终精确写回元素 0 并释放提交状态。
+    formal_hint: |
+      (is_vmerge && mask[i] == 0) |-> (vd[i] == vs2[i]);
+      (is_reduction) |-> eventually(elem0_written_without_cross_tx_bleed)
+    exceptions_and_waivers:
+      - 未实现归约或浮点向量比较的精简实现
+    trigger_recipe: |
+      1. 对 `vmerge` 置掩码全 0/交错 01 且预置旧 `vd` 为哨兵；测全不等与 NaN 的浮点比较；
+      2. 对归约遍历 `vm∈{0,1}`、`vl=0/1/满`、分数 `LMUL` 与背靠背异值输入。
+    observation_points: |
+      目的向量/掩码每一位、元素 0 写回拍点、浮点标志位以及提交队列释放情况。
+    classic_pitfall: |
+      复用带旧值掩蔽逻辑的写回通路实现 `vmerge`；归约树漏裁活跃元素或串入下一事务输入；边界 `vl` 漏写元素 0 挂死提交。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V V 扩展掩码与归约语义约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；掩码/归约场景 {scenario} 输出错误或挂死（{actual}）。
+      请确认修复掩码选择旁路、事务隔离与元素 0 提交，或书面豁免 {id}。
+
+  - id: L-RVVEC-MEM-SPLIT-01
+    pack: riscv-vec
+    version: "0.1.0"
+    title: 分段、跨步、索引与掩码向量访存的交错寻址、边界与防饿死
+    applies_when:
+      - 访存单元支持 RVV 分段、跨步、索引、首元素故障（FOF）或掩码字节访存（`vlm`/`vsm`）
+    statement: |
+      分段访存须按元素跨步与 `NFIELDS` 字段偏移精确交错读写各寄存器字段（禁退化为连续块或复制相同字段值）；
+      掩码访存仅允许访问 `ceil(vl/8)` 字节范围；`vstart >= vl` 时不得产生访存或写寄存器副作用且必须正常退休；
+      非对齐/多微操作拆分及连续向量访存重放不得饿死更老标量访存写口或阻塞提交。
+    formal_hint: |
+      (is_mask_mem) |-> (accessed_bytes <= ceil(vl / 8));
+      (vstart >= vl) |-> (!mem_side_effect && !reg_write && retires_ok)
+    exceptions_and_waivers:
+      - 不支持分段或掩码访存的精简实现（须验证非法编码报错）
+    trigger_recipe: |
+      1. 以递增哨兵配合 `nf=2/3/6` 与非单位 stride 测分段读写；将 `vl=1..15` 紧邻页边界测 `vlm`/`vsm`；
+      2. 构造 `vstart==vl`（含分段写与 `vlm`）校验退休；连续注入向量重放检验更老标量 store 写口活性。
+    observation_points: |
+      发往内存的地址/字节掩码序列、目的寄存器字段交错内容、退休拍点及标量写口推进延迟。
+    classic_pitfall: |
+      地址忽略 `stride` 或字段偏移；掩码访存硬编码固定总线宽度越界读页；`vstart==vl` 跳过发射却未返回退休确认。
+    violation_severity_hint: critical
+    best_layer: ut
+    source_ref: RISC-V V 扩展访存拆分与边界规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；向量访存场景 {scenario} 越界/错址/饿死或卡死退休（{actual}）。
+      请确认修复字段偏移、字节边界、空操作退休与重放公平性，或书面豁免 {id}。
+
+  - id: L-RVVEC-TRAP-ISO-01
+    pack: riscv-vec
+    version: "0.1.0"
+    title: 向量访存异常的后续元素隔离、防数据泄漏、VS 保护与锁回收
+    applies_when:
+      - 向量访存拆分为多微操作/多元素流水，并与存储前递、异常回滚、`VS` 脏态追踪及异常锁交互
+    statement: |
+      元素 `k` 触发页错/访问错/断点后，元素 `>=k` 不得提交内存写入、不得向后续 load 前递数据，
+      故障加载严禁将未授权内存数据（如跨特权级数据）暴露至目的寄存器；若无元素实际提交修改，
+      `VS` 状态不得从 Clean 误变为 Dirty；异常/回滚必释放向量异常锁与重放占用，标签复用不得串染后续指令，
+      也不得预置提交延迟吞没后续 trap 或损坏 `vstart`。
+    formal_hint: |
+      (vec_elem_fault(k)) |-> (!commit_elem_ge(k) && !fwd_elem_ge(k) && !leak_unauth_data)
+    exceptions_and_waivers:
+      - 原子单拍单元素顺序提交、无提前入队前递的极简实现（仍须验证 `VS` 与 `vstart`）
+    trigger_recipe: |
+      1. 构造跨页/PMP 边界的非单位跨步 load 与 store（前半合法、中段故障、后半命中后续 load）；
+      2. 以 `VS=Clean`、`vstart=1` 触发首活跃元素故障，背靠背发射异常向量访存与标量访存检验锁回收与标签隔离。
+    observation_points: |
+      内存修改、后续 load 前递值、目的向量残留、`mstatus.VS`、`vstart`、异常归属与后续指令活性。
+    classic_pitfall: |
+      仅在提交级拦截异常而未撤回已入存储队列的后续元素前递；按发射而非实际写提交置 `VS=Dirty`；异常锁漏清导致死锁。
+    violation_severity_hint: critical
+    best_layer: it
+    source_ref: RISC-V V 扩展异常隔离与安全防泄漏约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；向量异常场景 {scenario} 发生后续泄漏/脏态误置/锁死/串染（{actual}）。
+      请确认补齐后续元素撤回、提交态置脏与锁回收，或书面豁免 {id}。
+
+  - id: L-RVVEC-TRIG-ELEM-01
+    pack: riscv-vec
+    version: "0.1.0"
+    title: 向量访存触发器逐活跃元素匹配、最早元素仲裁与精确 xtval
+    applies_when:
+      - 硬件调试触发器支持对 RVV 单元步长、跨步、索引、分段及 FOF 访存做数据地址匹配
+    statement: |
+      向量访存触发器必须对每个活跃元素（含非首元素与非零 `vstart` 续执元素）按精确元素字节地址与访问类型
+      执行 `EQ`/`GE`/`LT` 比较；多触发器或多元素同时命中时须优先选择顺序最早的匹配元素（而非最小触发器槽号），
+      上报的 `xtval` 必须为命中元素的精确字节地址而非整条指令的首活跃字节。
+    formal_hint: |
+      (multi_vec_trig_hit) |-> (selected == earliest_program_order_elem && xtval == matched_elem_addr)
+    exceptions_and_waivers:
+      - 未实现向量触发器数据地址匹配的精简调试实现
+    trigger_recipe: |
+      对 unit-stride、segment、indexed、FOF 构造非首元素命中（前元素不命中、后元素分别命中高/低触发槽），
+      覆盖 `EQ`/`GE`/`LT` 与连续两次非零 `vstart` 续执。
+    observation_points: |
+      触发命中标志、上报 `xtval`/`vstart` 以及多槽并发命中时选中的元素索引。
+    classic_pitfall: |
+      为省面积仅送 flow 首字节地址进触发器；或按触发槽索引固定优先而非按元素顺序优先仲裁。
+    violation_severity_hint: high
+    best_layer: it
+    source_ref: RISC-V Sdtrig 与 RVV 触发器交互约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；向量触发场景 {scenario} 选错元素/槽或 xtval 失真（{actual}）。
+      请确认逐活跃元素比较并按元素顺序仲裁，或书面豁免 {id}。
+
+  - id: L-RVVEC-AGNOSTIC-01
+    pack: riscv-vec
+    version: "0.1.0"
+    title: vta/vma 尾部与掩码策略合规且正常完成后 vstart 自动归零
+    applies_when:
+      - 执行带 `vl < VLMAX` 或带掩码（`vm=0`）的向量指令（含加宽目的寄存器与 `vstart>0` 续执）
+    statement: |
+      `vta=0` 时尾部元素（`>=vl`）必须严格保持原值不变，`vma=0` 时被掩蔽元素（`mask[i]==0`）必须严格保持原值不变
+      （加宽指令须按宽目标宽度执行）；`vta=1`/`vma=1` 下只允许保留原值或写全 1（禁泄漏无关旧寄存器）；
+      每条正常退休的向量指令完成后 `vstart` 必须无条件清零。
+    formal_hint: |
+      (vta == 0 && i >= vl) |=> (vd_next[i] == vd_prev[i]);
+      (vec_inst_retire_no_trap) |=> (vstart == 0)
+    exceptions_and_waivers:
+      - 强制实现 agnostic 恒写全 1 或恒保留的合法实现（须与参考模型策略配置一致）
+    trigger_recipe: |
+      预先向目的寄存器填入独异哨兵值，分别测试 `vta/vma ∈ {0,1}×{0,1}`（覆盖 `vl=0/1/奇/VLMAX`、加宽与 `vstart>0`），
+      逐元素核对尾部/掩蔽字节与指令退休后的 `vstart==0`。
+    observation_points: |
+      目的寄存器全宽元素逐字节对照、`vstart` 退休后读回值及 `vta/vma` 策略一致性。
+    classic_pitfall: |
+      在 `vta=0` 或 `vma=0` 下误用清零/全 1 覆盖未活跃元素；或 `vl=0` 空操作漏清非零 `vstart`。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V V 扩展尾部/掩码策略与 vstart 规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；策略/vstart 场景 {scenario} 破坏未活跃元素或未清 vstart（{actual}）。
+      请确认补齐 undisturbed 保护与退休清零，或书面豁免 {id}。
+
+  - id: L-RVVEC-VXRM-VXSAT-01
+    pack: riscv-vec
+    version: "0.1.0"
+    title: vxrm 四种舍入模式边界精确且 vxsat 饱和标志严格粘滞
+    applies_when:
+      - 实现 RVV 定点算术/缩窄裁剪指令及 `vxrm`/`vxsat` CSR
+    statement: |
+      `vxrm[1:0]` 全部四种舍入模式（`rnu`/`rne`/`rdn`/`rod`）在正负 `.5` 半数边界必须按规范精确舍入；
+      `vxsat` 属于粘滞位：一旦任意活跃元素发生饱和即须置 1，后续无饱和定点指令不得将其清零
+      （仅软件显式写 CSR 可清零），且被掩蔽或尾部元素饱和不得误置 `vxsat`。
+    formal_hint: |
+      (vxsat_prev == 1 && !csr_wr_vxsat) |=> (vxsat_next == 1);
+      (masked_off_overflow_only) |=> (!sets_vxsat)
+    exceptions_and_waivers:
+      - 不含定点饱和指令的精简 RVV 子集
+    trigger_recipe: |
+      遍历 `vxrm=0..3` × 正负 `.5` 半数输入；先后执行饱和指令与无饱和指令确认 `vxsat` 粘滞；
+      令饱和仅发生在 `>=vl` 或 `mask=0` 元素验证不误置 `vxsat`。
+    observation_points: |
+      结果元素值、`vxsat` 前后快照与 `vxrm` 舍入模式对应结果。
+    classic_pitfall: |
+      将 `vxsat` 实现为单指令覆盖写而非粘滞 OR，或对被掩蔽元素误累积饱和标志。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V V 扩展定点舍入与饱和标志约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；vxrm={vxrm} 场景 {scenario} 舍入或 vxsat 粘滞错误（{actual}）。
+      请确认修复舍入公式与活跃元素粘滞门控，或书面豁免 {id}。
+
+  - id: L-RVVEC-FOF-ELEM0-01
+    pack: riscv-vec
+    version: "0.1.0"
+    title: 首元素故障加载（FOF）元素 0 必陷入且非首元素截短 vl 不陷入
+    applies_when:
+      - 实现 RVV 单元步长首元素故障加载指令（`vle*ff.v`）
+    statement: |
+      按 RVV 官方语义，当 `vle*ff.v` 在元素 0 发生同步异常时必须正常触发 trap 且保持 `vl` 不变；
+      当异常发生在元素索引 `k > 0` 时不得触发 trap，而必须将 `vl` 缩减为 `k` 并保持元素 `0..k-1` 可用、
+      支持处理器修复映射后幂等重跑后续元素。
+    formal_hint: |
+      (fof_fault_elem == 0) |-> (trap_taken && $stable(vl));
+      (fof_fault_elem == k && k > 0) |-> (!trap_taken && vl_next == k)
+    exceptions_and_waivers:
+      - 未实现 `vle*ff.v`（须验证非法编码报错）
+    trigger_recipe: |
+      将不可访问页边界分别对齐到元素 0、元素 1、中间元素 `k` 与最后一个活跃元素 `vl-1`，
+      核对是否 trap、`vl` 更新值、前序元素数据完整性及重跑幂等性。
+    observation_points: |
+      trap 标志与 cause、`vl` 前后读值、目的向量 `0..k-1` 数据及后续页修复后重跑结果。
+    classic_pitfall: |
+      把元素 0 故障也静默改 `vl=0` 吞掉异常；或元素 `k>0` 故障仍误报异常或未缩减 `vl`。
+    violation_severity_hint: critical
+    best_layer: ut
+    source_ref: RISC-V V 扩展首元素故障加载规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；FOF 在元素 {k} 故障时 trap/vl 行为错误（{actual}）。
+      请确认区分元素 0 与元素 >0 的故障处理，或书面豁免 {id}。
+
+  - id: L-RVVEC-PERM-OVERLAP-V0-01
+    pack: riscv-vec
+    version: "0.1.0"
+    title: vslideup/vrgather/vcompress 重叠禁令、非零 vstart 与 v0 双重用途
+    applies_when:
+      - 实现 `vslideup`/`vrgather`/`vcompress` 或带掩码寄存器 `v0` 的向量指令
+    statement: |
+      `vslideup`、`vrgather` 与 `vcompress` 在规范禁止的源/目的（及 `vcompress` 的掩码源）重叠编码下须报非法指令；
+      `vcompress` 在非零 `vstart` 执行时须报非法指令且任何陷入必须以 `vstart=0` 上报；
+      当 `v0` 同时作数据读写与掩码（含按 `SEW` 动态变化的位映射及紧邻前序写 `v0` 后立刻作掩码消费）时须无冒险。
+    formal_hint: |
+      (is_vcompress && vstart != 0) |-> illegal_inst;
+      (forbidden_perm_overlap) |-> illegal_inst
+    exceptions_and_waivers:
+      - 仅支持合规子集的向量实现（仍须对禁止重叠与非零 `vstart` 报异常）
+    trigger_recipe: |
+      1. 扫描 `vslideup`/`vrgather`/`vcompress` 全部 `vd`/`vs2`/`vs1` 重叠编码；对 `vcompress` 注入 `vstart=1`；
+      2. 在不同 `SEW` 下先写 `v0` 下一拍立刻以 `vm=0` 消费 `v0` 作掩码（含合法 `v0` 同作源/目的场景）。
+    observation_points: |
+      非法指令异常标志、异常拍 `vstart`、`v0` 掩码位映射及紧邻写读结果。
+    classic_pitfall: |
+      漏检 `vcompress` 的非零 `vstart` 非法检查；或掩码 `v0` 旁路未纳入普通向量寄存器写回前递网络。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V V 扩展排列指令重叠与 v0 掩码约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；场景 {scenario} 漏报非法或 v0 掩码冒险（{actual}）。
+      请确认补齐重叠/vstart 检查与 v0 前递跟踪，或书面豁免 {id}。

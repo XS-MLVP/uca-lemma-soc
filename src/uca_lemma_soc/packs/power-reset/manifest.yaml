@@ -1,0 +1,19 @@
+pack_id: power-reset
+version: "0.1.0"
+tier: 1
+kind: domain
+title: 低功耗下电排空 / 电源域隔离 / 异步复位约束引理
+description: Opt-in domain constraint lemmas for low-power flush/WFI quiesce and drain, power-domain isolation clamps, async reset sync-release, neighbor X-prop immunity, and ICG-gated sticky error reset.
+license: Apache-2.0
+tags:
+  - power
+  - low-power
+  - isolation
+  - reset
+  - icg
+  - wfi
+lemmas_file: lemmas.yaml
+auto_match_hints:
+  - '(?:^|[^A-Za-z])(?:pwrdn|pwrdown|powerdown|l2flush|iso_en|isoclamp|upf)(?:[^A-Za-z]|$)'
+  - '(?:^|[^A-Za-z])(?:resetgen|syncreset|asyncreset|icg|clkgate|wfi)(?:[^A-Za-z]|$)'
+  - '(?:^|[^A-Za-z])(?:coreq|coack|syscoreq|syscoack)(?:[^A-Za-z]|$)'

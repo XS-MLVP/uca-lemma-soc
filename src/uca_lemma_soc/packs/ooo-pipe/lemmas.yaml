@@ -1,0 +1,202 @@
+# Out-of-Order Backend Pipeline Structural Constraint Lemmas (ooo-pipe@0.1.0)
+# ISA-agnostic domain constraints for rename, ROB, issue queue, operand cache, and fusion gating.
+
+lemmas:
+  - id: L-OOO-WB-COLLIDE-01
+    pack: ooo-pipe
+    version: "0.1.0"
+    title: 跨寄存器堆与变延迟单元的共享物理写回口冲突互斥
+    applies_when:
+      - 乱序发射队列经共享物理写回端口或旁路总线服务多个功能单元（含跨寄存器堆或变延迟迭代单元）
+    statement: |
+      写回端口忙表必须在共享物理写回口粒度（而非仅按目的寄存器堆分表）建模占用，
+      且变延迟功能单元（如除法/开方）不得凭硬编码固定延迟提前释放写回冲突占位；
+      任意拍点到达同一物理写回口的微操作数严禁超过端口容量。
+    formal_hint: |
+      (wb_port_cap == 1) |-> (wb_arrivals_this_cycle <= 1)
+    exceptions_and_waivers:
+      - 具备独立缓冲仲裁且证实满时反压功能单元不丢结果的写回网络（须实测反压无丢失）
+    trigger_recipe: |
+      1. 并发发射目的寄存器堆不同但共用同一物理写回口的两条指令；
+      2. 先发射实际延迟高于标称值的变延迟迭代指令，再在标称延迟结束拍精确发射同口短延迟指令。
+    observation_points: |
+      各共享物理写回口每拍到达计数、端口忙表状态以及写回数据/目标标签完整性。
+    classic_pitfall: |
+      为不同寄存器堆各自维护独立忙表忽略物理口共享；或写死固定延迟使变延迟结果晚到撞拍。
+    violation_severity_hint: critical
+    best_layer: it
+    source_ref: 乱序后端共享写回端口结构冲突约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；写回口 {port} 在场景 {scenario} 出现超容量撞拍（{actual}）。
+      请确认按物理端口建模忙表并取消变延迟硬编码释放，或书面豁免 {id}。
+
+  - id: L-OOO-BUSY-RECOV-01
+    pack: ooo-pipe
+    version: "0.1.0"
+    title: 非重命名忙碌表与小容量快照队列在取消/边界下的守恒与恢复
+    applies_when:
+      - 后端维护非重命名全局忙碌表/计分板或参数化深度的重命名快照队列
+    statement: |
+      未纳入该资源消费范围的指令严禁置位对应源/目的忙碌或读使能标志；非重命名忙碌表必须具备
+      与异常、重定向、流水停顿同步的精确恢复路径防死锁；快照队列在任意合法参数（含最小容量 `Depth=1`）下
+      满/空判定必须准确，满时严禁静默覆写有效快照。
+    formal_hint: |
+      (non_consumer_inst) |-> (!sets_resource_busy_or_ren);
+      (snapshot_full && enq_req) |-> (!overwrites_valid_snapshot)
+    exceptions_and_waivers:
+      - 明确固定 `Depth>=4` 且编译期静态断言禁止小深度的参数化实现（须附静态断言）
+    trigger_recipe: |
+      1. 发射无关指令（叠加异常/重定向取消）核验非重命名忙表未误置位且不死锁；
+      2. 在 `Depth=1` 与 `Depth=2` 参数下连续发起两次分支快照入队且不出队，检验反压与内容完整性。
+    observation_points: |
+      忙碌表/读使能位、冲刷恢复拍点、快照队列满/空标志以及全部存活快照内容。
+    classic_pitfall: |
+      `head == tail` 在 `Depth=1` 退化为恒不满导致第二次入队覆盖旧快照；或仅在正常写回清忙漏处理异常/取消。
+    violation_severity_hint: critical
+    best_layer: ut
+    source_ref: 乱序重命名快照与计分板恢复约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；场景 {scenario} 出现误置忙死锁或快照覆写（{actual}）。
+      请确认补齐取消恢复路径与小深度满判定，或书面豁免 {id}。
+
+  - id: L-OOO-ROB-COMMIT-01
+    pack: ooo-pipe
+    version: "0.1.0"
+    title: 压缩/分 bank ROB 的提交计账、回卷连续性与异常标签隔离
+    applies_when:
+      - 重排序缓冲（ROB）采用分 bank 组织、多指令压缩槽位或导出槽位标签用于延迟异常回写
+    statement: |
+      压缩槽位与重命名缓冲在任意混合完成/冲刷场景下的已提交指令计数必须与实际退休微架构指令数严格守恒；
+      队列指针从尾 bank 回卷至首 bank 且首 bank 就绪时须保证连续提交不永久停摆；
+      已退休/冲刷的槽位标签复用前必须作废全部在途延迟异常与状态锁，禁止旧异常污染新指令。
+    formal_hint: |
+      (committed_count_delta == actual_retired_uop_or_inst_count);
+      (wrap_to_bank0 && bank0_ready) |-> eventually(commits_bank0)
+    exceptions_and_waivers:
+      - 非分 bank 且无槽位压缩的简单环形 ROB（仍须满足计数守恒与标签隔离）
+    trigger_recipe: |
+      1. 填满尾 bank 并预置首 bank 头部就绪，观测跨回卷拍连续提交；
+      2. 构造压缩槽位前段正常、后段异常/回滚核对提交计数；制造延迟异常与快速退休复用竞态并连发异常指令。
+    observation_points: |
+      提交计数与实际退休数差值、跨 bank 指针推进、旧异常锁释放与复用槽位异常归属。
+    classic_pitfall: |
+      计账位宽或分支漏减压缩槽内被取消指令；跨 bank 边界误判当拍已空；缺少代次屏蔽迟到异常。
+    violation_severity_hint: critical
+    best_layer: formal
+    source_ref: 乱序重排序缓冲完整性约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；ROB 场景 {scenario} 计账失衡/回卷停摆或异常串槽（{actual}）。
+      请确认修复压缩计账、回卷条件与标签隔离，或书面豁免 {id}。
+
+  - id: L-OOO-REGCACHE-FUSE-01
+    pack: ooo-pipe
+    version: "0.1.0"
+    title: 操作数缓存一致性、成对零寄存器边界与指令融合门控
+    applies_when:
+      - 后端含操作数缓存、成对/多寄存器写指令（如 `rd` 与 `rd+1`）或译码期指令融合缓存
+    statement: |
+      操作数缓存命中值必须与最新已写回寄存器堆严格一致（含窄加载/扩展与写回淘汰竞态）；
+      成对/多寄存器写指令在 `rd` 为最大索引号（如绕回零寄存器 `x0`）时不得破坏零寄存器恒零不变量；
+      禁用指令融合瞬间须清空在途融合元数据，且命中调试断点/异常触发标记的指令严禁被融合吞没。
+    formal_hint: |
+      (opcache_hit(r)) |-> (opcache_val == regfile_latest(r));
+      (!fusion_en) |-> (!stale_fusion_meta_active)
+    exceptions_and_waivers:
+      - 不含操作数缓存、成对写或指令融合的精简后端（逐项核对不适用子项）
+    trigger_recipe: |
+      1. 构造窄加载写后紧接异类指令命中操作数缓存；执行最高索引 `rd` 成对写检查 `x0` 不变；
+      2. 在可融合窗口动态关闭融合使能；对可融合序列第二条设置断点触发器验证正常上报。
+    observation_points: |
+      操作数缓存读出值 vs 寄存器堆、`x0` 读回、融合关闭后输出及次条指令断点触发。
+    classic_pitfall: |
+      某写回通路更新寄存器堆却漏失效操作数缓存；仅判 `rd==0` 漏判 `rd+1` 绕回；关融合未清已锁存元数据。
+    violation_severity_hint: high
+    best_layer: it
+    source_ref: 乱序操作数缓存与指令融合安全约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；场景 {scenario} 出现缓存失步/零寄存器破坏或融合吞断点（{actual}）。
+      请确认补齐缓存同步、成对写边界与融合门控，或书面豁免 {id}。
+
+  - id: L-OOO-FREELIST-RAT-01
+    pack: ooo-pipe
+    version: "0.1.0"
+    title: 物理寄存器空闲表零泄漏防早用且推测/架构映射表回滚一致
+    applies_when:
+      - 乱序后端包含物理寄存器重命名映射表（sRAT/aRAT）、空闲表（Free List）与分支/异常检查点
+    statement: |
+      任意时刻同一物理寄存器严禁同时出现在“空闲表”与“活跃映射表”中，已分配寄存器在更老同目的指令退休前
+      绝不得提前归还复用，冲刷/异常回滚后泄漏数必须为 0；推测映射表在检查点恢复或全量回滚后须与精确架构映射表逐项一致。
+    formal_hint: |
+      (inflight_allocated_set & freelist_set) == 0;
+      (full_rollback_done) |=> (sRAT == aRAT && free_cnt == PRF_SIZE - ARCH_REGS)
+    exceptions_and_waivers:
+      - 无寄存器重命名的顺序流水线（标 NOT_APPLICABLE）
+    trigger_recipe: |
+      构造密集同目的寄存器 WAW 重命名、多级嵌套分支预测失误回滚与异常全刷，
+      排空后核对空闲表计数归位、零重复分配以及架构映射表全项核对。
+    observation_points: |
+      空闲表读写指针与计数、同拍分配/释放集合互斥性、以及回滚后 sRAT 与 aRAT 对比。
+    classic_pitfall: |
+      多发射同拍释放“同周期内刚被覆写”的旧物理寄存器错用未更新索引，导致永久泄漏或早复用毁值。
+    violation_severity_hint: critical
+    best_layer: formal
+    source_ref: 乱序处理器重命名与空闲表守恒约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；重命名/回滚场景 {scenario} 出现早复用/泄漏或映射错乱（{actual}）。
+      请确认修复检查点恢复与空闲表指针守恒，或书面豁免 {id}。
+
+  - id: L-OOO-WAKEUP-REPLAY-01
+    pack: ooo-pipe
+    version: "0.1.0"
+    title: 唤醒广播防漏/防早唤且推测重放调度有界无活锁
+    applies_when:
+      - 乱序发射队列依赖唤醒广播（wakeup）与推测发射失败后的重放（replay）机制
+    statement: |
+      多条功能单元并发广播就绪标签时消费者不得漏接唤醒脉冲；被取消/预测失败/缓存未命中的投机标签
+      不得触发消费者带着垃圾数据提前发射而不回滚；被重放的指令必须在有界周期内得到再调度推进，严禁陷入无限重放活锁。
+    formal_hint: |
+      (wakeup_cancelled_tag) |-> (!irreversible_consumer_exec_with_bad_data);
+      (replay_requested) |-> eventually(replayed_and_retired_or_killed)
+    exceptions_and_waivers:
+      - 无投机唤醒或无重放机制的静态调度发射队列
+    trigger_recipe: |
+      1. 构造多路长/短延迟结果同拍广播唤醒同一队列内多个消费者；
+      2. 在 load 命中推测失败（cache miss/前递未就绪）窗口发射紧随其后的相关消费者并观测重放收敛拍数。
+    observation_points: |
+      就绪位翻转、取消后重放触发与完成拍点、消费者实际输入操作数以及活锁超时监控。
+    classic_pitfall: |
+      投机唤醒链未携带取消传播导致二级消费者使用垃圾值执行；或重放优先级反转导致无限重发活锁。
+    violation_severity_hint: critical
+    best_layer: formal
+    source_ref: 乱序发射唤醒广播与重放调度约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；唤醒/重放场景 {scenario} 漏唤/误算或活锁（{actual}）。
+      请确认补齐广播并发处理、取消传播与重放保底调度，或书面豁免 {id}。
+
+  - id: L-OOO-EPOCH-FLUSH-01
+    pack: ooo-pipe
+    version: "0.1.0"
+    title: 推测代次标签（epoch）回卷隔离且冲刷后零残余幽灵项
+    applies_when:
+      - 流水线或发射/访存缓冲采用滚动代次/分支掩码标签（epoch/branch mask）执行快速冲刷
+    statement: |
+      冲刷/分支误预测后所有年轻队列槽位（含中间寄存级与跨单元在途响应）必须彻底清零或被新代次标签隔离，
+      禁止任何幽灵旧指令在随后泄漏修改架构状态；有限位宽代次计数器回卷时不得与仍存活的极老在途项撞号而误杀正确路径。
+    formal_hint: |
+      (epoch_wrap_window) |-> (!live_old_entry_shares_new_epoch);
+      (flush_done) |-> (!ghost_valid_survives)
+    exceptions_and_waivers:
+      - 每次冲刷保证彻底同步清空全部队列且无滚动代次标签的实现
+    trigger_recipe: |
+      连续触发超过 `2^epoch_bits` 次分支误预测与重定向（期间故意卡住一条最老在途长延迟指令），
+      验证无代次撞号误杀且排空后零幽灵写回/异常。
+    observation_points: |
+      各队列 valid 位与代次标签分布、长延迟老指令是否幸存退休以及冲刷后写回计数。
+    classic_pitfall: |
+      `epoch` 位宽过窄且未反压保护导致回卷后新指令与未退休老指令同号，引发误杀或漏杀。
+    violation_severity_hint: high
+    best_layer: formal
+    source_ref: 乱序流水线代次标签与冲刷完备性约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；冲刷/回卷场景 {scenario} 出现幽灵残留或代次撞号误杀（{actual}）。
+      请确认扩展代次保护/满前反压并补齐全部寄存级冲刷，或书面豁免 {id}。

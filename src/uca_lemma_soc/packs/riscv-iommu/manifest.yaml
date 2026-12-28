@@ -1,0 +1,15 @@
+pack_id: riscv-iommu
+version: "0.1.0"
+tier: 1
+kind: protocol
+title: RISC-V IOMMU 设备地址翻译与 IOTLB 隔离约束引理
+description: Opt-in architectural constraint lemmas for RISC-V IOMMU device/process context translation, denied-response cache exclusion, multi-stage permission rechecks, and non-cached slot reuse isolation (original wording, no verbatim spec copy).
+license: Apache-2.0
+tags:
+  - riscv
+  - iommu
+  - iotlb
+  - ddtp
+lemmas_file: lemmas.yaml
+auto_match_hints:
+  - '(?:^|[^A-Za-z])(?:iommu|iotlb|ddtp|pdtp|ioptw)(?:[^A-Za-z]|$)'

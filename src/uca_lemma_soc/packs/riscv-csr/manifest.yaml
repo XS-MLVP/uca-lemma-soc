@@ -1,0 +1,23 @@
+pack_id: riscv-csr
+version: "0.1.0"
+tier: 1
+kind: protocol
+title: RISC-V CSR / 特权级 / 异常 / Trigger / AIA 约束引理
+description: Opt-in architectural constraint lemmas distilled from public RISC-V Privileged, Debug Trigger, and AIA specifications (original wording, no verbatim spec copy).
+license: Apache-2.0
+tags:
+  - riscv
+  - csr
+  - privilege
+  - exception
+  - trigger
+  - aia
+lemmas_file: lemmas.yaml
+auto_match_hints:
+  - (?:^|[^A-Za-z])(?:m|s|h|vs)status(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])(?:m|s|h)envcfg(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])(?:m|s|h)tval2?(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])tdata[123](?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])(?:m|s|vs)ie(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])(?:imsic|aplic|vgein|topei|topi)(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])(?:xret|mret|sret)(?:[^A-Za-z]|$)

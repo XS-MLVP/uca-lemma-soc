@@ -1,0 +1,98 @@
+name: Version policy
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review, labeled, unlabeled]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "Full merged main commit SHA to retry"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  release-label:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: git fetch --tags origin refs/heads/main:refs/remotes/origin/main
+      - run: python .github/scripts/version_policy.py label --require-bootstrap "$GITHUB_EVENT_PATH"
+
+  tag:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: read
+    concurrency:
+      group: uca-lemma-soc-version-tag
+      cancel-in-progress: false
+    env:
+      TARGET_COMMIT: ${{ inputs.commit || github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select next SemVer tag from merged PR
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TARGET_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          git fetch --tags origin refs/heads/main:refs/remotes/origin/main
+          prs="$RUNNER_TEMP/associated-prs.json"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$TARGET_COMMIT/pulls" | jq -s 'add // []' > "$prs"
+          args=()
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            args+=(--require-pr)
+          fi
+          tag="$(python .github/scripts/version_policy.py next "$TARGET_COMMIT" "$prs" "${args[@]}")"
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v5
+        if: steps.version.outputs.tag != ''
+        with:
+          python-version: "3.12"
+      - name: Verify pack manifests and setuptools-scm version, then push tag
+        if: steps.version.outputs.tag != ''
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python -m pip install pyyaml 'setuptools-scm>=8' packaging
+          python .github/scripts/check_pack_versions.py "$TAG"
+          if ! git show-ref --verify --quiet "refs/tags/$TAG"; then
+            git -c user.name='github-actions[bot]' \
+                -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+                tag -a "$TAG" "$TARGET_COMMIT" -m "uca-lemma-soc ${TAG#v}"
+          fi
+          test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$TARGET_COMMIT"
+          git checkout --detach "$TARGET_COMMIT"
+          version="$(python -m setuptools_scm)"
+          python - "$TAG" "$version" <<'PY'
+          import sys
+          from packaging.version import Version
+          tag, version = sys.argv[1:]
+          if Version(version) != Version(tag):
+              raise SystemExit(f"Tag {tag} does not match package version {version}")
+          PY
+          git push origin "refs/tags/$TAG:refs/tags/$TAG"
+      - name: Dispatch release workflow
+        if: steps.version.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          jq -n --arg tag "$TAG" --arg sha "$TARGET_COMMIT" \
+            '{event_type: "version-tagged", client_payload: {tag: $tag, sha: $sha}}' |
+            gh api --method POST "repos/$GITHUB_REPOSITORY/dispatches" --input -

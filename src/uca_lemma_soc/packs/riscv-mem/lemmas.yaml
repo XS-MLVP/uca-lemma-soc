@@ -1,0 +1,480 @@
+# RISC-V Memory / LSU / LSQ / AMO / LR-SC Constraint Lemmas (riscv-mem@0.1.0)
+# Distilled from public RISC-V Unprivileged (RVWMO, A, misaligned) specs (original wording, no verbatim copy).
+
+lemmas:
+  - id: L-RVMEM-LRSC-01
+    pack: riscv-mem
+    version: "0.1.0"
+    title: LR/SC 保留集须被冲突写/失效准确打破且不得伪成功或活锁
+    applies_when:
+      - 模块实现 RISC-V `A` 扩展 `LR.W`/`LR.D`/`SC.W`/`SC.D` 保留监控逻辑
+    statement: |
+      `SC` 仅在对应地址保留仍有效且无冲突写/失效干扰时方可返回成功（`rd=0`）并更新内存；
+      无配对 `LR`、地址不匹配、被他核写/探测失效打断、或前次 `SC` 已消费保留后，第二次 `SC` 必须返回失败（非 0）且**不得修改内存**；
+      需正确处理 `.aq`/`.rl` 配对排序语义；若实现 `Zawrs`（`wrs.nto`/`wrs.sto`），无前序 `LR` 不得误挂死，
+      挂起中断与保留失效均须唤醒，`wrs.sto` 须有界自动唤醒。
+    formal_hint: |
+      (sc_fire && !reservation_valid_for(addr)) |-> (sc_rd != 0 && mem_unchanged)
+    exceptions_and_waivers:
+      - 明确按规范对部分受限间隔执行保守失败的 `SC`（须核实无干扰合法紧邻序列最终可成功）
+    trigger_recipe: |
+      1. 单独执行 `SC`（无 `LR`）、`LR->SC->SC`、地址错配 `LR(A)->SC(B)`；
+      2. 在 `LR` 与 `SC` 之间注入同块写或失效探测；
+      3. 验证失败 `SC` 写回非 0 且内存原值未改，合法无干扰序列 `LR->SC` 正常成功。
+    observation_points: |
+      `SC` 返回码（0 vs 非 0）、内存回读值以及并发失效后保留标志清除拍点。
+    classic_pitfall: |
+      失败 `SC` 仍误发出写使能修改内存；或保留地址比对截断高位造成跨页误成功。
+    violation_severity_hint: critical
+    best_layer: ut
+    source_ref: RISC-V Unprivileged Spec A 扩展
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；LR/SC 场景 {scenario} 返回或写内存错误（{actual}）。
+      请确认修复保留失效与失败写抑制，或书面豁免 {id}。
+
+  - id: L-RVMEM-AMO-ERR-01
+    pack: riscv-mem
+    version: "0.1.0"
+    title: AMO 原子读改写不得撕裂且总线错误/异常须保留 xtval 不改内存
+    applies_when:
+      - 模块执行 `AMOSWAP`/`AMOADD`/`AMOXOR`/`AMOAND`/`AMOOR`/`AMOMIN*`/`AMOMAX*`
+    statement: |
+      AMO 必须返回修改前旧值并原子写入按操作与宽度计算的新值（含 32 位符号扩展语义）；
+      遭遇总线拒绝/损坏或异常（如 `denied`/`corrupt`/PMP/页错）时，须保留精确 `xtval` 并上报异常，绝不得在失败情况下修改目标内存；
+      多微操作原子比较交换（CAS）须保持全周期原子性，且故障重试路径须严格仅重试一次并清除已锁存硬件错误标志。
+    formal_hint: |
+      (amo_err_or_fault) |-> (trap_reported && xtval == amo_va && mem_unchanged)
+    exceptions_and_waivers:
+      - 明确由下级总线返回写错且下级已拒写的实现（须验证上游准确报 fault 与 `xtval`）
+    trigger_recipe: |
+      1. 遍历全部 AMO 操作与 32/64 位符号边界（含 `INT_MIN`/`INT_MAX`），确认返回旧值与写入新值精确；
+      2. 注入 `denied`/`corrupt`/访问错，核对上报异常、`xtval` 完整地址与目标内存未受损。
+    observation_points: |
+      AMO 写回值（旧值）、异常 cause 与 `xtval`、`override_xtval` 类标志以及内存回读值。
+    classic_pitfall: |
+      `tl_denied`/`tl_corrupt` 时漏覆盖 `xtval` 导致报告错误地址；或 32 位 `AMOMIN`/`AMOMAX` 符号扩展错位。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V A 扩展与异常规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；AMO 操作 {op} 异常/xtval/原子性错误（{actual}）。
+      请确认修复原子运算与错误上报，或书面豁免 {id}。
+
+  - id: L-RVMEM-MISALIGN-01
+    pack: riscv-mem
+    version: "0.1.0"
+    title: 非对齐访存拆分须保证异常 cause/mtval 准确且跨页无部分污染
+    applies_when:
+      - LSU/LSQ 支持硬件非对齐拆分或上报非对齐访存异常
+    statement: |
+      跨缓存行/跨页的非对齐访存若在第二半段触发页错、访问错或非缓存异常，必须上报规范指定的异常 cause
+      与全宽精确故障地址 `xtval`（不得误用首半段地址、截断高位或错误 cause）；且需遵守相关禁用非对齐 CSR 控制位，
+      在任一半段失败前不得对外提交不可撤销副作用。
+    formal_hint: |
+      (misalign_split_fault(half2)) |-> (reported_cause == cause(half2) && reported_xtval == fault_addr(half2))
+    exceptions_and_waivers:
+      - 不支持硬件非对齐拆分且所有非对齐均直接报 misaligned address 异常（验证 cause 与完整 VA）
+    trigger_recipe: |
+      构造跨页边界非对齐 load/store（分别让首半段合法而次半段触发 PF/AF/IO 异常），
+      核对异常 cause、`xtval`、写提交抑制，以及队列释放无残留陈旧 valid。
+    observation_points: |
+      两半段各自响应、最终上报 cause/`xtval`、内存提交记录以及非对齐队列 valid/指针状态。
+    classic_pitfall: |
+      非对齐拆分的次半段触发 uncache/异常时误覆写 `mtval` 为对齐后基址或错误 cause；或异常同拍队列出队残留 valid。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V 非对齐访存异常规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；非对齐场景 {scenario} 异常/地址或队列状态错误（{actual}）。
+      请确认修复拆分异常归因与提交门控，或书面豁免 {id}。
+
+  - id: L-RVMEM-FWD-ORDER-01
+    pack: riscv-mem
+    version: "0.1.0"
+    title: Store-to-Load 字节级前递须精确匹配 PA 与最新顺序
+    applies_when:
+      - LSQ/ForwardModule/Sbuffer 对后续 load 执行在途 store 数据前递
+    statement: |
+      前递命中必须基于完整物理地址（而非仅虚拟别名 tag）与逐字节掩码匹配：
+      同字节多条在途 store 命中时必须取**程序序最新**一条；部分重叠须准确拼合最新字节与旧字节或触发重放；
+      若匹配范围超界或数据尚未就绪，不得返回陈旧内存数据或错配相邻字节；
+      访存相关性预测（如 Store-Set）或禁用推测模式下须保证唤醒活性，不得导致等待 load 永久挂死。
+    formal_hint: |
+      (load_overlaps_older_store(pa, byte_i)) |-> (fwd_byte[i] == youngest_store_byte[i] || load_replayed)
+    exceptions_and_waivers:
+      - 无在途前递且强制等待 store 落盘后读取的极简核
+    trigger_recipe: |
+      1. 构造不同 VA 映射到相同 PA（别名）与相同低位 VA 映射到不同 PA 的成对 store/load；
+      2. 构造多条部分重叠、跨行边界、写队列回绕时的 load 前递；
+      3. 验证每字节等于最新在途 store 对应字节（数据未就绪时触发等待/重放而非吐旧值）。
+    observation_points: |
+      前递命中/掩码、重放标志、最终返回给 load 的逐字节数据以及与参考内存模型对比。
+    classic_pitfall: |
+      PA 匹配混用 VA tag 导致别名漏前递或误前递；或回绕队列计算“最年轻”比较符号翻转取到更老 store。
+    violation_severity_hint: critical
+    best_layer: ut
+    source_ref: RISC-V RVWMO 存储前递一致性
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；前递场景 {scenario} 返回错误字节（实测 {actual}，期望 {expected}）。
+      请确认修复 PA 范围匹配与年龄比较，或书面豁免 {id}。
+
+  - id: L-RVMEM-MMIO-SPEC-01
+    pack: riscv-mem
+    version: "0.1.0"
+    title: IO/Non-Cacheable 访存严禁推测发射、合并或重复执行
+    applies_when:
+      - 模块发射、缓冲或管理 MMIO / IO / Non-Cacheable 读写事务
+    statement: |
+      对于具有副作用的 IO/MMIO 区域，绝不得在指令确认非推测（ROB head / committed）前提前向外发射；
+      不得将两笔独立 IO 读写合并、重排或重复发射（该原则同样适用于前端非缓存取指）；
+      非缓存缓冲处于可发往总线态时仍须纳入读冲突前递/阻塞范围且接收 `ready` 不得被 `flush` 永久门控致死锁；
+      遭遇重定向/取消且尚未发射时必须彻底清除而不留残影。
+    formal_hint: |
+      (is_io_req && !non_speculative) |-> (!bus_issue_fire)
+    exceptions_and_waivers:
+      - 明确允许按设备属性缓冲/合并的弱序 WC 区间（须区分 Device-nGnRnE 与 NC）
+    trigger_recipe: |
+      在年轻指令位置放置 IO load/store，先让其处于未退休态多拍并叠加重定向取消，确认零总线发射；
+      成为最老非推测指令后放行，核对总线仅发射恰好一次、无合并无重排。
+    observation_points: |
+      总线发射次数/顺序/拍点与退休确认拍点的先后关系，以及取消后的零副作用。
+    classic_pitfall: |
+      `Uncache` 队列未等非推测标志或同址第二笔 NC store 绕过前序在途事务导致重复读/写或死锁。
+    violation_severity_hint: critical
+    best_layer: ut
+    source_ref: RISC-V PMA IO 非推测规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；IO/NC 事务 {tx} 发生推测发射/合并/重复（{actual}）。
+      请确认补齐非推测门控与单发约束，或书面豁免 {id}。
+
+  - id: L-RVMEM-SIZE-SIGN-01
+    pack: riscv-mem
+    version: "0.1.0"
+    title: 窄宽度加载符号/零扩展与字节选通严格精确
+    applies_when:
+      - 访存单元支持 LB/LBU/LH/LHU/LW/LWU/LD 与 SB/SH/SW/SD 多宽度访问
+    statement: |
+      有符号窄加载（`LB`/`LH`/`LW`）必须按最高符号位扩展至 XLEN，无符号窄加载（`LBU`/`LHU`/`LWU`）必须高位补 0，
+      非缓存窄浮点加载亦须按规范完成 NaN-boxing 高位填 1；窄写入仅可修改目标偏移字节，相邻未选字节须严格保持不变。
+    formal_hint: |
+      (load_signed && msb_of_width == 1) |-> (upper_bits == '1)
+    exceptions_and_waivers:
+      - 仅支持单一固定字宽的专用测试通路
+    trigger_recipe: |
+      对各宽度与所有合法字节偏移分别写入最高位为 0 与为 1 的模式（含邻字节哨兵），
+      逐一执行有/无符号加载并核对完整 XLEN 位模式与未改邻字节。
+    observation_points: |
+      写字节掩码、目标槽回读全宽字、以及加载返回的完整 XLEN 结果。
+    classic_pitfall: |
+      错将 `LWU` 按符号扩展或窄移位前未先清高位导致脏字节泄漏入结果寄存器。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V Unprivileged Spec 访存宽度与扩展
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；宽度/偏移 {case} 扩展或字节掩码错误（{actual}，期望 {expected}）。
+      请确认修复字节移位与符号扩展，或书面豁免 {id}。
+
+  - id: L-RVMEM-FENCE-RMW-01
+    pack: riscv-mem
+    version: "0.1.0"
+    title: 重定向取消后 S3/写缓冲不得泄漏未提交写入或迟到异常
+    applies_when:
+      - 访存流水线支持在多级阶段接收 `redirect`/`kill` 取消在途 load/store
+    statement: |
+      在访存流水线的任意未提交级收到命中取消/重定向信号后，该指令不得继续产生寄存器写回、
+      入队提交（LQ/SQ 写入）、异常上报、或延迟 evict/error 副作用；非命中的更老指令不受误伤。
+    formal_hint: |
+      (lsu_tx_killed(stage)) |=> (!wb_to_rob && !enq_lq_sq && !raises_exc && !delayed_side_effect)
+    exceptions_and_waivers:
+      - 明确已越过退休提交点且架构规定不可取消的 store 排空写回（须核对取消边界拍点）
+    trigger_recipe: |
+      分别在 S0/S1/S2/S3（及更深流水级）逐拍施加命中取消与不命中（更老指令）取消，
+      随后观测至少完整流水深度 + 2 拍的全部写回/入队/异常/错误输出口。
+    observation_points: |
+      写回 ROB valid/data、LQ/SQ 写口 valid、异常标志以及延迟 error/evict 输出。
+    classic_pitfall: |
+      仅用 `kill` 门控主输出而漏门控延迟错误、LQ 写入或预取标志，导致被取消指令污染后续状态。
+    violation_severity_hint: critical
+    best_layer: ut
+    source_ref: LSU 取消与异常隔离经验
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；在阶段 {stage} 取消后仍观察到副作用 {side_effect}。
+      请确认补齐全部延迟与副产物路径的 `!kill` 门控，或书面豁免 {id}。
+
+  - id: L-RVMEM-SPLIT-MASK-01
+    pack: riscv-mem
+    version: "0.1.0"
+    title: 非对齐与跨边界拆分须保证高低半字节掩码精确且无部分提交
+    applies_when:
+      - 访存单元支持跨缓存行、跨 16B 或跨页的非对齐读写拆分与合并
+    statement: |
+      非对齐拆分生成的低半段与高半段字节掩码必须在地址空间内互补且无重叠重复写；
+      低半段与高半段数据拼接须严格对齐原始宽度与字节序；若任一半段发生异常或被取消，
+      已拆分子请求均不得向内存或寄存器提交部分更新，且原子地址别名不得漏判。
+    formal_hint: |
+      (split_valid) |-> ((mask_lo & mask_hi) == 0 && (mask_lo | mask_hi) == full_mask)
+    exceptions_and_waivers:
+      - 不支持硬件非对齐拆分的极简核（所有非对齐直接报 misaligned 异常）
+    trigger_recipe: |
+      遍历全部字节偏移（1..max_width-1）跨 16B、缓存行及页边界构造读写，并在高/低半段分别注入异常与重定向，
+      核对掩码覆盖、未选邻字节完整性、异常无部分写入及别名冲突检测。
+    observation_points: |
+      拆分两半段的地址/掩码/数据、内存全字回读、异常标志以及写回合并结果。
+    classic_pitfall: |
+      高半段掩码位移方向或宽度截断错误导致重复写入低字节或漏写高字节；或低半段先行提交后高半段才报错。
+    violation_severity_hint: critical
+    best_layer: ut
+    source_ref: 非对齐访存拆分掩码与原子可见性约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；偏移/边界 {case} 拆分掩码或部分提交错误（{actual}）。
+      请确认修正掩码计算与双半段提交门控，或书面豁免 {id}。
+
+  - id: L-RVMEM-TERM-MUTEX-01
+    pack: riscv-mem
+    version: "0.1.0"
+    title: 单条访存指令终结路径须互斥且禁双写回漏写回或残留异常
+    applies_when:
+      - 访存流水线支持正常写回、异常、取消、重放等多条并行终结路径
+    statement: |
+      每一笔被发射的访存微操作在任意周期内必须严格走入唯一的终结动作（完成写回、上报异常、取消或登记重放），
+      绝不得出现同拍既触发异常又写回结果、重复写回、漏写回挂死，或把前一笔未清的陈旧异常残留给后续请求。
+    formal_hint: |
+      (lsu_uop_term) |-> $onehot0({wb_ok, wb_exc, cancelled, queued_replay})
+    exceptions_and_waivers:
+      - 规范明确允许异常携附加调试元数据单次提交（须仍仅产生一次退休事件）
+    trigger_recipe: |
+      同时构造重放条件+异常、取消+正常响应、背靠背异常→正常访存组合，
+      逐笔跟踪发射 ID 的写回次数、异常标志与是否遗留陈旧异常位。
+    observation_points: |
+      每个事务 ID 的写回/异常/取消/重放事件计数与先后关系。
+    classic_pitfall: |
+      异常分支置位了 `exception` 却未屏蔽常规写回或重放使能，导致双写回或陈旧异常污染下一笔。
+    violation_severity_hint: critical
+    best_layer: formal
+    source_ref: 访存流水线终结互斥约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；事务 {tx} 出现双终结/漏终结或陈旧异常（{actual}）。
+      请确认补齐终结互斥与异常位清零，或书面豁免 {id}。
+
+  - id: L-RVMEM-COMMIT-REDIR-01
+    pack: riscv-mem
+    version: "0.1.0"
+    title: 提交与重定向同拍边界下老指令不回滚且年轻访存不泄漏
+    applies_when:
+      - 存储队列或访存缓冲同时接收退休提交（commit）与同拍重定向（redirect）脉冲
+    statement: |
+      在 commit 与 redirect 同拍命中边界指令时，已达到提交点的更老或当前指令状态必须完整保留并推进落盘；
+      比重定向点更年轻的访存绝不得在同拍被误标为已提交（防止双重出队或未提交写入泄漏）或漏报滞后异常。
+    formal_hint: |
+      (same_cycle_commit_and_redirect) |-> (older_committed && !younger_committed_or_leaked)
+    exceptions_and_waivers:
+      - 架构明确规定提交拍物理上不会与针对自身的重定向重叠（须附父级提交边界契约）
+    trigger_recipe: |
+      精准构造 commit 与 redirect 同拍竞争（覆盖重定向目标为当前提交指令、紧邻下一指令、以及队列满/空边界），
+      跟踪队列头尾指针、出队次数与下游写入总数。
+    observation_points: |
+      `commit`/`redirect` 拍点、队列头尾/占用、下游写事务数及是否触发双重出队断言。
+    classic_pitfall: |
+      把同拍取消的年轻 store 误打上 `committed=1` 标记，随后再次出队引发 double deq 或脏写泄漏。
+    violation_severity_hint: critical
+    best_layer: it
+    source_ref: 访存提交-重定向边界约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；commit/redirect 同拍边界 {case} 发生误提交/回滚或双重出队（{actual}）。
+      请确认对齐年龄比较与提交屏蔽门控，或书面豁免 {id}。
+
+  - id: L-RVMEM-REPLAY-CTX-01
+    pack: riscv-mem
+    version: "0.1.0"
+    title: 访存重放须完整携带并恢复原请求属性、权限与异常上下文
+    applies_when:
+      - LSU/ReplayQueue 缓存因资源冲突、未命中或前递未就绪而被推迟重放的访存请求
+    statement: |
+      访存被登记入重放队列并于后续拍点重发时，必须完整保留原始请求的内存属性、有效特权级、
+      宽度/字节掩码、地址（含全宽或掩码语义）及伴随状态；重放发射绝不得窜用同拍新请求或当前已切换的上下文元数据。
+    formal_hint: |
+      (replay_reissue(tx)) |-> (reissued_ctx(tx) == original_ctx(tx))
+    exceptions_and_waivers:
+      - 无重放队列、仅靠单拍反压停顿流水线的极简实现
+    trigger_recipe: |
+      让携带特殊属性/权限/偏移/掩码的请求进入重放队列，在等待期间持续发送全异属性的新请求并切换状态，
+      比对重放发射时的全部属性、地址与异常归因是否与原请求逐位一致。
+    observation_points: |
+      入队前与重放发射拍的地址、掩码、属性、特权标签、指令 ID 与最终响应/异常。
+    classic_pitfall: |
+      重放路径漏存低频字段（如部分字节掩码、PBMT 或异常源标志），发射时直接从实时新请求或默认常量拼接。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: 访存重放上下文保真约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；重放请求 {tx} 丢失或窜用字段 {fields}（{actual}）。
+      请确认在重放条目中完整锁存原始上下文，或书面豁免 {id}。
+
+  - id: L-RVMEM-VIOLQ-BP-01
+    pack: riscv-mem
+    version: "0.1.0"
+    title: 违例检测队列在空/满/回卷/背压边界下须保序不丢不误报
+    applies_when:
+      - LSQ 维护乱序违例检测队列（load/store ordering violation queue）及回卷指针
+    statement: |
+      违例队列在空态、满态反压、队尾回卷至队首及同拍入队/出队竞争边界下，必须准确维持程序序与占用守恒，
+      禁止漏检真实写后读乱序违例、禁止在队列为空或指针竞态下触发虚假违例或阻塞队首退休。
+    formal_hint: |
+      (true_order_violation && !killed) |-> detected_by_violq;
+      (violq_empty) |-> (!false_violation_reported)
+    exceptions_and_waivers:
+      - 顺序发射无乱序访存重排的极简核（标 NOT_APPLICABLE）
+    trigger_recipe: |
+      1. 填满违例队列触发反压并跨指针回卷制造真实地址重叠乱序读写，校验全部检出且顺序正确；
+      2. 在队列空及仅 1 项且同拍出队/取消窗口检查无伪违例、无队首卡死。
+    observation_points: |
+      队列占用/头尾指针、反压 ready、违例重定向输出及被检测指令 ID 归属。
+    classic_pitfall: |
+      回卷场景年龄比较符号写反或队空未门控匹配 valid，导致漏检违例或向已清空槽发重定向。
+    violation_severity_hint: high
+    best_layer: formal
+    source_ref: 乱序访存违例检测队列约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；违例队列边界 {case} 出现漏检/误报或背压错乱（{actual}）。
+      请确认修复年龄比较、回卷与空队门控，或书面豁免 {id}。
+
+  - id: L-RVMEM-NC-FWD-ERR-01
+    pack: riscv-mem
+    version: "0.1.0"
+    title: NC/MMIO 待发缓冲须纳入前递/阻塞且错误响应禁被覆盖
+    applies_when:
+      - 非缓存/MMIO 读写经缓冲暂存后发往总线并收集返回错误响应
+    statement: |
+      处于“已接收待发往总线（can-issue）”状态的非缓存写缓冲条目仍须严格参与冲突读前递或排序阻塞，
+      禁止后续同址读绕过；总线返回的 `denied`/`corrupt`/访问错响应不得被后续无错状态或缓冲复用覆盖。
+    formal_hint: |
+      (nc_wr_pending_to_bus && overlap_rd) |-> (stalled_or_ordered);
+      (nc_resp_err) |-> err_preserved_to_retire
+    exceptions_and_waivers:
+      - 无非缓存写缓冲且直连单在途发出的通道
+    trigger_recipe: |
+      拉低总线写接收 ready 使 NC 写停留在待发态，紧接发起同址 NC 读核对序保护；
+      随后分别对 NC 读/写返回错误/拒绝/损坏响应并并发状态更新，检查错误是否完整送达退休级。
+    observation_points: |
+      总线读写发射先后序、待发态阻塞标志、以及上游收到的错误/损坏标志与地址。
+    classic_pitfall: |
+      冲突匹配漏算“已可发射但未握手”状态槽，或用默认无错响应覆写同拍到达的 `denied`/`corrupt`。
+    violation_severity_hint: critical
+    best_layer: it
+    source_ref: 非缓存缓冲一致性与错误保真约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；NC 缓冲场景 {scenario} 发生绕过或错误被覆盖（{actual}）。
+      请确认补齐待发态匹配与错误粘滞保持，或书面豁免 {id}。
+
+  - id: L-RVMEM-RVWMO-PPO-01
+    pack: riscv-mem
+    version: "0.1.0"
+    title: RVWMO 保留程序序、依赖、松弛 AMO 与 fence.tso 作用范围合规
+    applies_when:
+      - 多核或乱序访存子系统实现 RISC-V `RVWMO` 内存序模型（含 `.aq`/`.rl`/`fence.tso`）
+    statement: |
+      同地址操作必须满足 `po_loc` 局部一致性；地址/数据依赖与指向 store 的控制依赖不得被乱序破坏；
+      未置 `.aq`/`.rl` 的普通 AMO 按松弛语义执行（若依赖全屏障须显式使用 `.aqrl` 或 fence）；
+      `fence.tso` 须阻断本核前序 R→R/W 与 W→W 越序但不得误当全系统全局序列化屏障。
+    formal_hint: |
+      acyclic(po_loc | rf | co | fr);
+      acyclic(ppo | rfe | co | fr)
+    exceptions_and_waivers:
+      - 严格单序核且自然满足 SC/TSO（仍须校验 `po_loc` 与 litmus 无违例）
+    trigger_recipe: |
+      运行典型 RVWMO litmus 组合：`MP`、`SB`、`LB`、`IRIW`、`CoRR`/`CoWR`（含重叠不同宽度读写）、
+      带/不带 `.aq`/`.rl` 的 AMO 及 `fence.tso` 与跨核协同序列。
+    observation_points: |
+      各线程最终读回结果组合是否在 `RVWMO` 允许集合内（对齐 `herd7` 语义）。
+    classic_pitfall: |
+      误把无条件分支当读-读依赖屏障，或把重叠窄 load/宽 store 乱序导致违背 `po_loc`。
+    violation_severity_hint: critical
+    best_layer: system
+    source_ref: RISC-V RVWMO 公理化内存模型（herd7）
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；litmus 用例 {case} 出现 RVWMO 禁止结果（{actual}）。
+      请确认修复依赖追踪、同址序或屏障执行，或书面豁免 {id}。
+
+  - id: L-RVMEM-ZACAS-01
+    pack: riscv-mem
+    version: "0.1.0"
+    title: Zacas 原子比较交换对齐、奇偶寄存器对与中途故障回滚
+    applies_when:
+      - 实现 `Zacas` 扩展（`amocas.w`/`amocas.d`/`amocas.q`）
+    statement: |
+      `amocas.*` 须严格校验自然对齐（`d` 为 8B、`q` 为 16B）与双倍宽度寄存器偶对编码规则；
+      正确处理 `rd`/`rs1`/`rs2` 任意重叠及 `rd=x0`；执行期间须保持原子性、打破既有 `LR` 保留，
+      且在任一翻译/权限/总线错误下完整回滚不留半更新内存。
+    formal_hint: |
+      (amocas_misaligned) |-> misaligned_exc;
+      (amocas_fault) |-> (!partial_mem_modified)
+    exceptions_and_waivers:
+      - 未实现 `Zacas` 扩展（标 NOT_APPLICABLE）
+    trigger_recipe: |
+      覆盖比较相等/不等、`rd==rs1`/`rd==rs2`/`rd==x0`、奇偶寄存器非法编码、非对齐地址、
+      并发 `LR/SC` 干扰以及触发页错/访问错/D 位更新异常的边界。
+    observation_points: |
+      `rd` 返回旧值、内存新值/不变性、异常 cause 与并发保留破坏情况。
+    classic_pitfall: |
+      双字 `amocas.q` 拆分微操作故障后留下半字写入或漏判奇数寄存器非法编码。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V Zacas 原子比较交换规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；Zacas 场景 {scenario} 对齐/重叠/原子回滚错误（{actual}）。
+      请确认修复偶对校验与原子提交/回滚，或书面豁免 {id}。
+
+  - id: L-RVMEM-ZABHA-01
+    pack: riscv-mem
+    version: "0.1.0"
+    title: Zabha 字节/半字原子操作符号扩展、奇数半字异常与同字并发隔离
+    applies_when:
+      - 实现 `Zabha` 扩展（`*.b` 与 `*.h` 原子内存操作）
+    statement: |
+      字节与半字 AMO 写回 `rd` 的旧值必须按有符号扩展至 XLEN；半字 AMO（`.h`）遇到奇数地址须报非对齐异常；
+      多个核心并发对同一 32 位字内的不同字节/半字执行 AMO 时，不得出现相邻字节互相覆盖损坏。
+    formal_hint: |
+      (amoh_odd_addr) |-> misaligned_exc;
+      (zabha_ok) |-> (rd == sext_xlen(old_subword) && neighbor_bytes_preserved)
+    exceptions_and_waivers:
+      - 未实现 `Zabha` 扩展（标 NOT_APPLICABLE）
+    trigger_recipe: |
+      遍历 `.b`/`.h` 全操作与最高位为 1 的哨兵值（验证符号扩展）；对奇数地址发 `.h`；
+      双核/多请求并发敲击同一 32b 字的不同字节偏移核对邻字节无损。
+    observation_points: |
+      `rd` 全宽符号扩展值、奇数地址异常标志与整字回读各字节结果。
+    classic_pitfall: |
+      按零扩展返回 `rd`；或以整字读改写实现子字原子却无锁/掩码导致同字并发互相覆写。
+    violation_severity_hint: high
+    best_layer: it
+    source_ref: RISC-V Zabha 字节与半字原子操作规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；Zabha 场景 {scenario} 扩展/对齐或邻字节错误（{actual}）。
+      请确认修复符号扩展、对齐校验与子字并发隔离，或书面豁免 {id}。
+
+  - id: L-RVMEM-ZICOND-01
+    pack: riscv-mem
+    version: "0.1.0"
+    title: Zicond 条件清零零值边界、x0 操作数与紧邻旁路完整性
+    applies_when:
+      - 实现 `Zicond` 扩展（`czero.eqz` 与 `czero.nez`）
+    statement: |
+      `czero.eqz` 在 `rs2==0` 时必须输出 0、非零时输出 `rs1`；`czero.nez` 在 `rs2!=0` 时必须输出 0、
+      为 0 时输出 `rs1`；须正确处理 `rs1`/`rs2`/`rd` 为 `x0` 以及紧邻前序 ALU/访存结果旁路前递。
+    formal_hint: |
+      (czero_eqz) |-> (rd == (rs2 == 0 ? 0 : rs1));
+      (czero_nez) |-> (rd == (rs2 != 0 ? 0 : rs1))
+    exceptions_and_waivers:
+      - 未实现 `Zicond` 扩展（标 NOT_APPLICABLE）
+    trigger_recipe: |
+      穷举 `rs1/rs2` 为 `0`、`1`、`-1`、`INT_MIN` 与 `x0` 组合，并在紧邻前一条写入 `rs2` 的指令后背靠背发射。
+    observation_points: |
+      `rd` 写入结果、`x0` 不变性及背靠背旁路前递波形。
+    classic_pitfall: |
+      `czero.eqz` 与 `czero.nez` 极性接反；或只前递 `rs1` 漏前递条件源 `rs2`。
+    violation_severity_hint: medium
+    best_layer: ut
+    source_ref: RISC-V Zicond 条件清零规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；指令 {op}（rs1={rs1}, rs2={rs2}）输出 {actual}，期望 {expected}。
+      请确认修复条件极性与 `rs2` 旁路，或书面豁免 {id}。

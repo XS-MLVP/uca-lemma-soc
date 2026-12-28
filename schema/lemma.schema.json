@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "UCAgent Lemma Card",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "pack",
+    "version",
+    "title",
+    "applies_when",
+    "statement",
+    "exceptions_and_waivers",
+    "trigger_recipe",
+    "observation_points",
+    "source_ref",
+    "bug_report_template"
+  ],
+  "properties": {
+    "id": { "type": "string", "pattern": "^L-[A-Z0-9]+(?:-[A-Z0-9]+)+$" },
+    "pack": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*$" },
+    "version": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+(?:[-+][0-9A-Za-z.-]+)?$" },
+    "title": { "type": "string", "minLength": 2 },
+    "applies_when": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 2 } },
+    "statement": { "type": "string", "minLength": 10 },
+    "formal_hint": { "type": ["string", "null"] },
+    "exceptions_and_waivers": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 2 } },
+    "trigger_recipe": { "type": "string", "minLength": 10 },
+    "observation_points": { "type": "string", "minLength": 5 },
+    "classic_pitfall": { "type": ["string", "null"] },
+    "violation_severity_hint": { "type": "string", "enum": ["low", "medium", "high", "critical"] },
+    "best_layer": { "type": "string", "enum": ["ut", "formal", "it", "system", "static"] },
+    "source_ref": { "type": "string", "minLength": 2 },
+    "bug_report_template": { "type": "string", "minLength": 10 }
+  }
+}

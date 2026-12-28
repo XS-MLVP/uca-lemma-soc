@@ -1,0 +1,261 @@
+# RISC-V AIA (IMSIC / APLIC) & PLIC Constraint Lemmas (aia@0.1.0)
+# Distilled from public RISC-V AIA and PLIC specifications (original wording, no verbatim copy).
+
+lemmas:
+  - id: L-AIA-ID-BOUNDS-01
+    pack: aia
+    version: "0.1.0"
+    title: 中断编号 0 与超实现范围值不得回绕截断或虚构挂起
+    applies_when:
+      - 中断控制器接收按中断编号写入的 MSI/门铃/软件触发事件（最大已实现中断源数 N）
+    statement: |
+      编号 0 或严格大于已实现最大编号 N 的输入事件必须被静默丢弃（或按规范显式报错），
+      不得经低位截断回绕命中合法中断位；单拍有效的单事件写入接口在任意合法输入下至多影响一个目标中断位。
+    formal_hint: |
+      (msi_id == 0 || msi_id > MAX_ID) |-> (!modifies_any_eip);
+      (single_event_wr) |-> ($countones(eip_changed_bits) <= 1)
+    exceptions_and_waivers:
+      - 上游总线与地址译码器已严格证明永不传递越界编号（须附上游证明）
+    trigger_recipe: |
+      依次注入 `id=0`、`id=N`、`id=N+1`、`id=2^k`、`id=2^k+1`（k 为内部索引位宽）以及高位携带垃圾比特的载荷，
+      逐拍检查全部 pending 字与译码输出向量。
+    observation_points: |
+      各中断挂起字（`eip`）变化位图、候选输出寄存器与单拍翻转比特数。
+    classic_pitfall: |
+      直接取 `id[log2(N)-1:0]` 索引寄存器数组使 `N+1` 回绕置位源 1；或译码漏使能门控单拍激活多位。
+    violation_severity_hint: critical
+    best_layer: ut
+    source_ref: RISC-V AIA 中断号边界校验约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；输入中断号 {id_val} 引起回绕/误置或多位翻转（{actual}）。
+      请确认补齐 `1 <= id <= N` 完整比较门控，或书面豁免 {id}。
+
+  - id: L-AIA-IND-ILLEGAL-01
+    pack: aia
+    version: "0.1.0"
+    title: 间接中断寄存器窗口非法访问须无挂死、不泄候选且不误拒
+    applies_when:
+      - 模块实现按特权域或虚拟文件编号索引的间接寄存器窗口（如 `xiselect`/`xireg`）及顶层候选输出
+    statement: |
+      对未实现 `vgein`/虚拟文件编号、保留特权编码或越界选择值的读写必须按规范立即完成（返回零或上报受控非法例外），
+      不得阻塞流水线挂死；处于非法访问态时不得导出伪有效的顶层候选中断号；全部合法已实现文件及奇偶区段不得误判非法，
+      跨特权级并发/背靠背间接访问不得串读或拍点错位。
+    formal_hint: |
+      (illegal_indirect_sel) |-> eventually(resp_handshake_ok && !fake_topei_exposed)
+    exceptions_and_waivers:
+      - 不支持虚拟文件或间接窗口的简化中断控制器
+    trigger_recipe: |
+      遍历特权编码、合法奇偶 `xiselect` 区段、`vgein` 边界与越界值执行读写清零，并在非法态同拍注入合法 pending；
+      再背靠背混发不同特权级 `xireg` 与普通 CSR 读。
+    observation_points: |
+      响应 valid/握手延迟、非法例外标志、读回值、顶层候选输出及跨特权数据隔离。
+    classic_pitfall: |
+      仅在合法分支拉高 `rdata_valid` 造成非法 `vgein` 挂死核心；或未门控组合旁路导出伪 `topei`。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V AIA 间接访问完整性约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；间接访问 {sel} 挂死/误拒/泄候选或串读（{actual}）。
+      请确认补齐非法路径响应握手与特权隔离，或书面豁免 {id}。
+
+  - id: L-AIA-EIP-MSI-RACE-01
+    pack: aia
+    version: "0.1.0"
+    title: 软件写 pending 位与同字并发 MSI 锁存不得互相覆盖丢失
+    applies_when:
+      - 同一挂起寄存器字同时可被软件间接写（set/clear/write）和总线侧 MSI 投递事件更新
+    statement: |
+      软件间接写 pending 字与硬件 MSI 投递在同一周期命中同一字时，针对不同比特位的置位/清零均须合并保留；
+      外部 MSI FIFO 与直通请求同拍有效时，仲裁顺序必须保证不丢弃任一已接收事件且不因优先级反转引发饥饿。
+    formal_hint: |
+      (sw_wr_bit_a && msi_set_bit_b && a != b) |=> (bit_a_updated && bit_b_set)
+    exceptions_and_waivers:
+      - 硬件严格串行仲裁且软件写与 MSI 物理上不可能同拍生效的实现（须验证反压无丢失）
+    trigger_recipe: |
+      预置挂起字为已知模式，精确同拍发起软件写 bit A 与外部 MSI 置位 bit B（再测 A==B 冲突）；
+      构造 FIFO 非空叠加连续直通 MSI 的背靠背激励并核对最终挂起总量。
+    observation_points: |
+      软件写回读值、挂起位逐位合并结果、MSI FIFO 接收/弹出计数。
+    classic_pitfall: |
+      用整字 `mux` 代替逐位 `set/next` 合成导致互相吞写；或 FIFO 空判断与直通优先极性写反覆盖事件。
+    violation_severity_hint: high
+    best_layer: formal
+    source_ref: RISC-V AIA 并发挂起位合并约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；并发软件写与 MSI（{scenario}）丢失更新（{actual}）。
+      请确认改为逐位合并并核对 FIFO/直通仲裁，或书面豁免 {id}。
+
+  - id: L-AIA-TOPI-GUEST-01
+    pack: aia
+    version: "0.1.0"
+    title: xtopi 候选优先级仲裁、多虚拟文件隔离与陷入原因码一致
+    applies_when:
+      - 模块实现 `mtopi`/`stopi`/`vstopi`、`hvictl` 多候选仲裁或 ≥2 个虚拟中断文件
+    statement: |
+      `xtopi` 必须严格按规范对全部候选源（外部、软件、计数器溢出、虚拟注入、`DPR` 极性、零优先级与 `prio>=256` 饱和编码 `0xff`）
+      裁决 IID 与 IPRIO；对任一虚拟中断文件的 claim/读清仅修改该文件自身，严禁清除其他文件；
+      提交到陷阱原因寄存器的中断编号、目标特权域须与候选寄存器完全一致。
+    formal_hint: |
+      (claim_guest(g)) |=> (forall h != g: $stable(topei(h)));
+      (irq_taken) |-> (cause_iid == selected_topi_iid)
+    exceptions_and_waivers:
+      - 仅实现单中断文件无虚拟化扩展的控制器（仍须核对 `xtopi` 与 `mcause` 一致性）
+    trigger_recipe: |
+      1. 穷举 `vstopi` 各候选源组合、`DPR∈{0,1}`、`prio∈{0,1,255,256}`、`SEI+LCOFI` 并发；
+      2. 向 ≥2 个虚拟文件同时注入不同优先级 pending，逐个 claim 验证其余文件不变并比对 `mcause`。
+    observation_points: |
+      `mtopi`/`stopi`/`vstopi` 的 IID/IPRIO、各虚拟文件 `topei` 前后对比及陷入 `mcause`/`scause`/`vscause`。
+    classic_pitfall: |
+      `DPR` 方向写反或 `prio=256` 未饱和成 `0xff`；claim 清除使能未按文件号译码导致一清全清。
+    violation_severity_hint: high
+    best_layer: it
+    source_ref: RISC-V AIA xtopi 仲裁与客户隔离规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；仲裁/隔离场景 {scenario} 输出错 IID/IPRIO 或误清他文件（{actual}）。
+      请确认核对候选矩阵、饱和编码与按文件译码，或书面豁免 {id}。
+
+  - id: L-AIA-APLIC-LIFECYCLE-01
+    pack: aia
+    version: "0.1.0"
+    title: APLIC 叶域委托清零、源重激活净化、电平撤回与在途身份锁存
+    applies_when:
+      - APLIC 将中断源汇聚为多域 pending 并经握手接口发送 MSI
+    statement: |
+      非最高特权域须将最高域专属高基址寄存器视为只读零；叶域收到非法 `sourcecfg.D=1` 写须整寄存器清零而非仅屏蔽 D 位；
+      中断源从失活重激活时不得复活旧 pending/enable；电平源撤回有效态后 pending 须同步清除防中断风暴；
+      MSI 等待 ack 期间必须锁存实际发出源身份（兼顾 `genmsi`），ack 仅清除所锁存源且新请求不丢不挂死。
+    formal_hint: |
+      (leaf_domain_write_d1) |=> (sourcecfg_val == 0);
+      (msi_wait_ack) |-> (ack_clears_latched_src_only && !stuck_wait_ack)
+    exceptions_and_waivers:
+      - 无 MSI 模式仅直连线中断的 APLIC 配置（仍须校验叶域 `D=1` 与失活净化）
+    trigger_recipe: |
+      1. 非 M 域写专属高基址核对读回 0；叶域写 `D=1` 读回整字；
+      2. 激活→置 pending/enable→失活→重激活；电平源撤回检测停发；
+      3. 在等待 ack 期间切换更高优先级源并同拍发起 `genmsi`，核验依次发出且状态机回空闲。
+    observation_points: |
+      `sourcecfg`/高基址回读、pending/enable、`genmsi.Busy`、MSI 发射序列与 `waiting_ack` 转移。
+    classic_pitfall: |
+      用实时候选输出而非发包锁存 ID 作为 ack 清除目标；或失活仅屏蔽出口不复位内部位；或首笔 ack 后漏回空闲态。
+    violation_severity_hint: critical
+    best_layer: ut
+    source_ref: RISC-V AIA APLIC 域与源状态机规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；APLIC 场景 {scenario} 状态残留/清错源/风暴或卡死（{actual}）。
+      请确认补齐整寄存器清零、重激活复位与发送身份锁存，或书面豁免 {id}。
+
+  - id: L-AIA-PLIC-GATE-COMP-01
+    pack: aia
+    version: "0.1.0"
+    title: 递交总开关屏蔽、非法完成 ID 忽略与同拍认领-到达保序
+    applies_when:
+      - PLIC/中断控制器实现递交总开关、claim/complete 寄存器或脉冲/电平混合输入
+    statement: |
+      目标上下文递交总开关关闭（`delivery=0`）时不得对外拉起外部中断线；软件向完成寄存器写入不存在、
+      未实现或与未决源不匹配的 ID 时不得误完成任何合法源；claim/complete 与同源新中断（含单拍脉冲）同拍到达时，
+      新事件必须保留而非被清除优先级吞没。
+    formal_hint: |
+      (!delivery_en) |-> (!ext_irq_out);
+      (complete_wr_invalid_id) |=> all_claimed_sources_unchanged
+    exceptions_and_waivers:
+      - 纯边缘/纯直通无 claim-complete 寄存器的中断汇聚器
+    trigger_recipe: |
+      1. 置 `delivery=0` 后注入高优使能中断确认中断线保持低；
+      2. 认领源 k 后向 complete 写 `0`、`N+1` 与无关 ID，确认源 k 不变；
+      3. 精确对齐单拍脉冲与同源 claim/complete 同拍碰撞，验证后续仍触发中断。
+    observation_points: |
+      外部中断线电平、各源 pending/claimed 状态及脉冲碰撞后再次上报情况。
+    classic_pitfall: |
+      中断输出漏接 `delivery` 总开关；完成路径截断 ID 或漏比对已认领位；硬性让 clear 覆盖同拍新 set。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V PLIC/AIA 门控与认领-完成约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；门控/完成场景 {scenario} 出现泄漏/误完成或吞中断（{actual}）。
+      请确认补齐总开关门控、ID 匹配与同拍置位优先，或书面豁免 {id}。
+
+  - id: L-AIA-EITHRESH-RACE-01
+    pack: aia
+    version: "0.1.0"
+    title: eithreshold 严格大于阈值边界与 eidelivery=0x40000000 直通旁路
+    applies_when:
+      - IMSIC 中断文件实现 `eidelivery`、`eithreshold` 与 `eie`/`eip` 筛选逻辑
+    statement: |
+      仅中断标识/优先级编号严格大于 `eithreshold`（或 `eithreshold==0` 表示全放行）的使能挂起中断方可输出至 `topei`；
+      运行期动态抬高 `eithreshold` 与挂起中断竞态时须干净撤回通知不损状态；
+      当支持直通模式并置 `eidelivery=0x40000000` 时，本文件必须视作禁用同时放行外部直连中断信号，后台 `eip` 仍继续累积。
+    formal_hint: |
+      (eithreshold > 0 && pending_id >= eithreshold) |-> (!selected_in_topei);
+      (eidelivery == 0x40000000) |-> (local_imsic_disabled && legacy_ext_irq_passthrough)
+    exceptions_and_waivers:
+      - 明确不支持直通模式 `0x40000000` 且已按 WARL 限制写入值集合的纯 MSI 平台
+    trigger_recipe: |
+      1. 在 `eithreshold == id - 1`、`id`、`id + 1` 三边界分别测试筛选结果并在中断待受理同拍动态抬高阈值；
+      2. 向 `eidelivery` 写入 `0x40000000`，同时注入 MSI 与外部直连中断验证旁路与后台 `eip` 累积。
+    observation_points: |
+      `topei` 输出、`mip`/`sip` 外部中断线电平以及切换回 `eidelivery=1` 后累积的 `eip`。
+    classic_pitfall: |
+      阈值比较符号错用 `>=` 或 `<=` 差 1；或 `eidelivery=0x40000000` 误丢弃后台到达的 MSI 挂起位。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V AIA IMSIC 阈值与直通模式规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；阈值/直通场景 {scenario} 筛选或旁路错误（{actual}）。
+      请确认对齐阈值不等式与 `0x40000000` 旁路逻辑，或书面豁免 {id}。
+
+  - id: L-AIA-DOMAIN-MSIADDR-01
+    pack: aia
+    version: "0.1.0"
+    title: APLIC domaincfg 模式端序、mmsiaddrcfg 锁位 L 与拓扑地址公式
+    applies_when:
+      - APLIC 实现 `domaincfg`（`BE`/`IE`/`DM`）及根域 `mmsiaddrcfg`/`mmsiaddrcfgh`（`L`/`LHXS`/`HHXS`/`LHXW`/`HHXW`）
+    statement: |
+      `domaincfg.DM` 切换直连/MSI 模式与 `IE` 总开关及端序位 `BE` 须精确控制输出行为；
+      `mmsiaddrcfgh.L` 一旦置 1，全部地址配置字段即不可再修改（直至复位）；
+      MSI 目标物理地址计算必须严格按 `LHXW`/`HHXW`/`LHXS`/`HHXS` 提取组索引与核索引并正确移位拼接，不得错位覆盖相邻核。
+    formal_hint: |
+      (mmsiaddrcfgh_L == 1 && wr_msiaddrcfg) |=> msi_addr_cfg_unchanged
+    exceptions_and_waivers:
+      - 仅支持单域固定直连模式的极简 APLIC（标 NOT_APPLICABLE）
+    trigger_recipe: |
+      1. 切换 `domaincfg.IE`/`DM`/`BE` 验证中断路由与字节序；
+      2. 在多组多核非零 `LHXW`/`HHXW`/`LHXS`/`HHXS` 下核对生成的每笔 MSI 地址；
+      3. 置位 `L=1` 后尝试覆写高低配置寄存器并再次触发 MSI 验证原配置不变。
+    observation_points: |
+      生成的 MSI 目标物理地址、直连/MSI 路由切换、`L=1` 后配置回读与实际发射地址。
+    classic_pitfall: |
+      组索引位宽/移位少加 `+12` 页偏移导致多簇 MSI 落错物理页；或 `L=1` 只锁低字漏锁高字。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V AIA APLIC 域配置与 MSI 寻址规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；APLIC 域/寻址场景 {scenario} 锁失效或地址错算（{actual}）。
+      请确认对齐锁位保护与 LHX/HHX 位拼接公式，或书面豁免 {id}。
+
+  - id: L-AIA-INCLRIP-CLAIM-01
+    pack: aia
+    version: "0.1.0"
+    title: APLIC in_clrip 边沿/电平碰撞与 claimi 空文件原子低号决胜
+    applies_when:
+      - APLIC 实现 `in_clrip` 源挂起清除寄存器或直连模式 `claimi` 认领操作
+    statement: |
+      边沿触发源的新边沿与软件写 `in_clrip` 同拍发生时不得丢失新边沿；电平触发源在输入仍有效期间清除后须立即重新置位挂起；
+      空挂起状态下执行 `claimi` 须返回 0 且不破坏状态；并发多个同优先级源时 `claimi` 必须原子返回最小 ID 且禁重复认领。
+    formal_hint: |
+      (no_pending_irq && claimi_rd) |-> (claimi_val == 0);
+      (tie_prio_pending(a, b) && a < b) |-> (claimi_val_id == a)
+    exceptions_and_waivers:
+      - 无直连 `claimi` 的纯 MSI 域（仍须验证 `in_clrip` 边沿/电平语义）
+    trigger_recipe: |
+      1. 对边沿源构造脉冲与 `in_clrip` 同拍碰撞；对电平源保持拉高时写 `in_clrip` 验证保持挂起；
+      2. 空态连读 `claimi`；置位两个同优先级源并发读 `claimi` 核验原子性及最小 ID 决胜。
+    observation_points: |
+      `in_clrip` 前后源 pending、`claimi` 返回 ID/优先级及再次读取变化。
+    classic_pitfall: |
+      `in_clrip` 写清优先级高于新边沿置位导致丢中断；或同优先级仲裁选错最大 ID。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V AIA APLIC 网关与 claimi 规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；网关/claimi 场景 {scenario} 丢边沿/空读异常或决胜错（{actual}）。
+      请确认修复同拍置位优先与原子低号仲裁，或书面豁免 {id}。

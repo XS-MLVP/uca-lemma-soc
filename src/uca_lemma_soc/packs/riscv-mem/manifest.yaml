@@ -1,0 +1,20 @@
+pack_id: riscv-mem
+version: "0.1.0"
+tier: 1
+kind: protocol
+title: RISC-V 内存序 / LR-SC / AMO / 非对齐 / 前递约束引理
+description: Opt-in architectural constraint lemmas distilled from public RISC-V Unprivileged (RVWMO, A, misaligned) specifications and LSU verification experience (original wording, no verbatim copy).
+license: Apache-2.0
+tags:
+  - riscv
+  - lsu
+  - lsq
+  - rvwmo
+  - amo
+  - lrsc
+lemmas_file: lemmas.yaml
+auto_match_hints:
+  - (?:^|[^A-Za-z])(?:lrsc|lr_sc|amo)(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])(?:loadqueue|storequeue|forwardmodule|unalignqueue|atomics)(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])misalign(?:ed)?(?:[^A-Za-z]|$)
+  - (?:^|[^A-Za-z])sbuffer(?:[^A-Za-z]|$)

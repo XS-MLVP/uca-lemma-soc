@@ -1,0 +1,18 @@
+pack_id: fpu
+version: "0.1.0"
+tier: 1
+kind: domain
+title: 浮点单元（IEEE-754）标志 / 精度对齐 / 迭代 FSM 约束引理
+description: Opt-in domain constraint lemmas for scalar and vector floating-point units covering IEEE-754 exception flags, multi-precision result/flag alignment, conversion opcode uniqueness, and iterative div/sqrt FSM hygiene.
+license: Apache-2.0
+tags:
+  - fpu
+  - ieee754
+  - fflags
+  - sqrt
+  - div
+  - fp
+lemmas_file: lemmas.yaml
+auto_match_hints:
+  - '(?:^|[^A-Za-z])(?:fpu|fflags|frm|fpsqrt|fpdiv|fdiv|fsqrt|fcvt|fround)(?:[^A-Za-z]|$)'
+  - '(?:^|[^A-Za-z])(?:fmac|fma|nanbox|fadd|fmul)(?:[^A-Za-z]|$)'

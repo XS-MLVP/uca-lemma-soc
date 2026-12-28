@@ -1,0 +1,19 @@
+pack_id: debug
+version: "0.1.0"
+tier: 1
+kind: protocol
+title: RISC-V Debug / DM / JTAG / Sdtrig 调试约束引理
+description: Opt-in architectural constraint lemmas for RISC-V Debug mode, halt/single-step, DRET, JTAG/DM reset isolation, system bus access, and Sdtrig trigger chaining (original wording, no verbatim spec copy).
+license: Apache-2.0
+tags:
+  - riscv
+  - debug
+  - jtag
+  - dm
+  - sdtrig
+  - trigger
+lemmas_file: lemmas.yaml
+auto_match_hints:
+  - '(?:^|[^A-Za-z])(?:dcsr|dpc|dret|ndmreset|trstn|jtag|sbbusy|openocd)(?:[^A-Za-z]|$)'
+  - '(?:^|[^A-Za-z])(?:tdata[123]|tinfo|itrigger|icount|dmode|mcontrol6)(?:[^A-Za-z]|$)'
+  - '(?:^|[^A-Za-z])(?:debugmodule|haltreq|resethaltreq)(?:[^A-Za-z]|$)'

@@ -1,0 +1,145 @@
+# System Timer, MMIO Decode, Multi-Bus Routing & DMA Constraint Lemmas (io-periph@0.1.0)
+# Domain constraints for timer/comparator writes, unmapped error termination, exclusive bus routing, and DMA completion.
+
+lemmas:
+  - id: L-IO-TIMER-MMIO-01
+    pack: io-periph
+    version: "0.1.0"
+    title: 定时器计数写生效、比较边界语义与未映射地址访问错返回
+    applies_when:
+      - 系统实现内存映射定时器/比较器（如 `mtime`/`mtimecmp`/`stimecmp`/`vstimecmp`）或固定地址译码器
+    statement: |
+      规范定义可写的计数器寄存器在写入后须按规定延迟可见生效（禁误映射只读或依赖未文档化伴随写触发）；
+      比较值边界（如置 0 或等于当前计数值）须一致驱动中断挂起位；访问未映射物理地址须返回明确总线错/访问异常，
+      慢速无响应外设须提供受控错误报告而非诱发核心不可恢复死锁。
+    formal_hint: |
+      (unmapped_pa_access) |-> eventually(bus_err_or_access_fault);
+      (writable_timer_wr(v)) |=> timer_base_reflects(v)
+    exceptions_and_waivers:
+      - 规范明确标为只读影子副本的定时器视图寄存器（须附地址映射文档）
+    trigger_recipe: |
+      1. 写可写计数器后连续读回核对基值跳变；将比较值设为 `0`、当前值、当前值+1 验证中断挂起；
+      2. 向未映射空洞地址发起 load/store 验证返回访问错；注入慢/无响应外设验证错误超时路径。
+    observation_points: |
+      计数器回读序列、定时中断挂起电平、总线错误/访问错响应及核心存活状态。
+    classic_pitfall: |
+      总线译码把可写计数器误标只读；写值停在影子槽漏接提交触发；未映射地址由默认从端静默返回 OKAY。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: 系统定时器与 MMIO 译码边界约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；定时器/MMIO 场景 {scenario} 写失效、边界错或静默 OKAY（{actual}）。
+      请确认修复寄存器读写映射与未映射错误返回，或书面豁免 {id}。
+
+  - id: L-IO-ROUTE-DMA-01
+    pack: io-periph
+    version: "0.1.0"
+    title: 多总线地址译码互斥无双发且 DMA 突发响应不丢拍不死锁
+    applies_when:
+      - 子系统依地址与安全属性将事务分流至多个互连口（如一致性口 vs 外设口）或含 DMA 读写引擎
+    statement: |
+      内部地址路由表须与外部互连及内存属性表完全一致，任一事务只能精确路由至唯一目标总线
+      （严禁漏路由挂死或向双总线重复发射），安全/非安全属性组合不得在交叉开关内死锁；
+      DMA 发出的 N 笔突发读写在并发一致性流量下须收齐全部数据拍与响应，无数据损坏、丢拍或死锁。
+    formal_hint: |
+      (issued_tx) |-> $onehot(routed_bus_vec);
+      (dma_burst_issued) |-> eventually(all_dma_beats_and_resps_complete)
+    exceptions_and_waivers:
+      - 单一出口总线且无 DMA 引擎的模块（标 NOT_APPLICABLE）
+    trigger_recipe: |
+      1. 枚举每段地址边界 ±1 字节及安全/非安全属性组合，监测全部对外口确认恰有一路发射且收到终结响应；
+      2. 在多核并发内存流量下发起背靠背多笔未完成 DMA 突发读写，核对拍数守恒与数据校验和。
+    observation_points: |
+      全部对外总线端口发射独热向量、响应计数、DMA 拍数守恒及回读校验。
+    classic_pitfall: |
+      内部交叉开关与外部 PMA/路由表边界失配引发双发或黑洞挂死；DMA 缓冲在多笔并发返回时错位计数吞拍。
+    violation_severity_hint: critical
+    best_layer: it
+    source_ref: 多总线路由互斥与 DMA 突发守恒约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；路由/DMA 场景 {scenario} 双发/漏路由/丢拍或死锁（{actual}）。
+      请确认对齐地址路由表并修复 DMA 并发响应计数，或书面豁免 {id}。
+
+  - id: L-IO-SSTC-HTIMEDELTA-01
+    pack: io-periph
+    version: "0.1.0"
+    title: Sstc 虚拟定时（time+htimedelta）、STCE 门控与 RV32 分写安全
+    applies_when:
+      - 实现 `Sstc` 扩展（`stimecmp`/`vstimecmp`）、`htimedelta` 或 32 位拆分写的 64 位定时器比较器
+    statement: |
+      虚拟定时中断挂起条件须按 64 位无符号模加 `(time + htimedelta) >= vstimecmp` 判定并保持粘滞至比较值重编程为未来值；
+      `menvcfg.STCE`/`henvcfg.STCE` 关闭时低特权访问须分别报非法/虚拟指令；RV32 分写高/低字时须兼容安全哨兵序防伪中断；
+      物理 `time` 回退或 `htimedelta` 跳变时须正确重算比较状态。
+    formal_hint: |
+      (vstimecmp_cmp_met) |-> eventually(vstip_pending);
+      (!henvcfg_stce && vs_access_vstimecmp) |-> virtual_inst_exc
+    exceptions_and_waivers:
+      - 未实现 `Sstc` 或无虚拟化扩展的实现（标 NOT_APPLICABLE）
+    trigger_recipe: |
+      1. 构造 `time + htimedelta` 跨 `2^64` 回绕及 `vstimecmp` 等于 `0`/当前值/`MAX` 边界；
+      2. 关闭 `menvcfg.STCE`/`henvcfg.STCE` 检查 trap cause；模拟 RV32 先写高字全 1 安全序列与回退 `time`。
+    observation_points: |
+      `STIP`/`VSTIP` 电平、trap cause、回绕边界行为及重设 `vstimecmp` 后撤销响应。
+    classic_pitfall: |
+      按有符号而非无符号比较 `(time + htimedelta) >= vstimecmp`；或漏用 `henvcfg.STCE` 门控 `vstimecmp`。
+    violation_severity_hint: high
+    best_layer: it
+    source_ref: RISC-V Sstc 与虚拟化定时器规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；Sstc 场景 {scenario} 比较/门控或回绕错误（{actual}）。
+      请确认对齐无符号 64b 模加比较与 STCE 门控，或书面豁免 {id}。
+
+  - id: L-IO-DMA-COH-SG-01
+    pack: io-periph
+    version: "0.1.0"
+    title: DMA 跨行部分写一致性与分散-聚集（SG）描述符自覆写/环路防护
+    applies_when:
+      - DMA 支持硬件一致性、跨缓存行/4KB 拆分或链表式分散-聚集（Scatter-Gather）描述符解析
+    statement: |
+      DMA 部分缓存行写与处理器脏副本并发时不得损坏未选字节或读回陈旧值；非对齐与跨缓存行/4KB 边界传输须准确拆分并维持精确字节选通；
+      分散-聚集链遇到自循环指针、缺失结束符或数据目的地址覆盖待取描述符区域时须按规范安全检错/终止而非失控覆写。
+    formal_hint: |
+      (dma_partial_line_wr) |-> untouched_bytes_preserved;
+      (dma_sg_invalid_or_overlap) |-> controlled_err_or_terminate
+    exceptions_and_waivers:
+      - 无 SG 链表或非一致性 DMA（仍须核对跨行/4KB 拆分与字节选通）
+    trigger_recipe: |
+      1. 处理器写脏目标缓存行后立刻启动 DMA 读与同址部分字节写；
+      2. 构造跨 64B 与 4KB 边界的非对齐 SG 链、自指环描述符及数据覆盖下条描述符地址用例。
+    observation_points: |
+      缓存行整行回读、首末拍字节选通、SG 错误状态位与通道终止状态。
+    classic_pitfall: |
+      DMA 跨页拆分在反压拍丢失地址增量；或无上限拉取 SG 自环链表导致总线永不空闲。
+    violation_severity_hint: high
+    best_layer: system
+    source_ref: SoC DMA 一致性与分散-聚集验证准则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；DMA 场景 {scenario} 损坏邻字节/失一致性或 SG 失控（{actual}）。
+      请确认修复边界拆分、一致性维护与 SG 错误保护，或书面豁免 {id}。
+
+  - id: L-IO-DMA-ABORT-ERR-01
+    pack: io-periph
+    version: "0.1.0"
+    title: DMA 突发中途总线错或软件 Abort 须优雅完拍排空且可恢复
+    applies_when:
+      - DMA 引擎支持多拍未完成突发读写、总线错误上报或软件主动 `ABORT`/`STOP` 控制
+    statement: |
+      多拍突发中途遭遇 `SLVERR`/`DECERR` 或收到软件 `ABORT` 时，DMA 必须遵循总线协议优雅完成或排空当前在途事务
+      （严禁中途撕裂握手留悬挂 ID），准确上报错误/中断与停机描述符指针，并在有界拍内回归空闲支持重新初始化。
+    formal_hint: |
+      (dma_mid_burst_err_or_abort) |-> eventually(all_ids_drained && ch_idle_recoverable)
+    exceptions_and_waivers:
+      - 单拍阻塞式无中止功能的极简外设 DMA
+    trigger_recipe: |
+      分别在多拍突发首拍、中拍、末拍注入 `SLVERR`/`DECERR` 及软件 `ABORT`，
+      监测总线协议合法性、全部 ID 排空、错误状态/中断以及重配新任务是否成功。
+    observation_points: |
+      总线握手合规、在途事务 ID 归零、中断与停机指针寄存器以及恢复后首笔新传输结果。
+    classic_pitfall: |
+      收到 `ABORT` 立即强清状态机造成未结清 AXI/CHI 突发永久挂死互联。
+    violation_severity_hint: high
+    best_layer: it
+    source_ref: SoC DMA 异常中止与恢复验证准则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；DMA 中止/错误场景 {scenario} 悬挂 ID 或无法恢复（{actual}）。
+      请确认补齐在途排空收尾与空闲重置路径，或书面豁免 {id}。

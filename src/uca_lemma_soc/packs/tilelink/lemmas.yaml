@@ -1,0 +1,391 @@
+# TileLink (TL-UL / TL-UH / TL-C) Protocol Constraint Lemmas (tilelink@0.1.0)
+# Distilled from public SiFive TileLink Specification 1.8.1 / 1.9.3 concepts (original wording, no verbatim spec copy).
+
+lemmas:
+  - id: L-TL-CHAN-ORDER-01
+    pack: tilelink
+    version: "0.1.0"
+    title: 遵循 A < B < C < D < E 无死锁通道优先级
+    applies_when:
+      - 模块实现多通道 TileLink（尤其含 B/C/E 的 TL-C）接口并可对低优先级通道反压
+    statement: |
+      高优先级通道的接收与推进绝不得依赖低优先级通道先行释放（A < B < C < D < E）。
+      具体而言，E（GrantAck）、D（Grant/ReleaseAck）与 C（ProbeAck/Release）不得被 A（Acquire/Get/Put）
+      或 B（Probe）的阻塞所反压卡死。
+    formal_hint: |
+      (!a_ready || !b_ready) |-> eventually(c_fire && d_fire && e_fire)
+    exceptions_and_waivers:
+      - 单通道/TL-UL 无 B/C/E 通道的简单从设备（标 NOT_APPLICABLE）
+    trigger_recipe: |
+      1. 持续拉低低优先级出口 ready（如阻断 A 或 B 通道并塞满相应缓冲）；
+      2. 同时注入更高优先级事务（如 C/ProbeAck、D/Grant、E/GrantAck）；
+      3. 确认高优先级通道仍可在有限拍内完成握手而不发生死锁。
+    observation_points: |
+      各通道 valid/ready 状态及在阻塞期间 C/D/E 通道是否继续推进完成。
+    classic_pitfall: |
+      将 A 与 C/D 共享同一单缓冲队列或统一仲裁阻断条件，导致 A 满时卡死必须先行完成的 ProbeAck/GrantAck。
+    violation_severity_hint: critical
+    best_layer: formal
+    source_ref: TileLink Spec 1.8.1/1.9.3 通道优先级规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；阻断低优先级通道 {blocked} 期间高优先级通道 {high} 卡死超过 {cycles} 拍。
+      请确认解耦通道依赖，或书面豁免 {id}。
+
+  - id: L-TL-PENDING-ACQ-01
+    pack: tilelink
+    version: "0.1.0"
+    title: Acquire 等待 Grant 期间主端不得发同块 Acquire/Release
+    applies_when:
+      - 模块作为 TL-C Master 发起 AcquireBlock/AcquirePerm 与 Release/ReleaseData
+    statement: |
+      对同一缓存块地址，只要前序 Acquire 尚未收到匹配的 Grant/GrantData，主端绝不得再次发起
+      针对同一块的第二个 Acquire 或 Release 事务。
+    formal_hint: |
+      (pending_grant(block)) |-> (!acquire_fire(block) && !release_fire(block))
+    exceptions_and_waivers:
+      - 模块不作为 TL-C Master（仅 Slave/TL-UL）
+    trigger_recipe: |
+      对同一地址发起 Acquire 后暂缓返回 D 通道 Grant，同时继续向模块注入同块读写/驱逐触发请求，
+      观测 A/C 通道确认未发出第二个同块 Acquire 或 Release。
+    observation_points: |
+      A 通道 Acquire 与 C 通道 Release 的地址、source 与 D 通道 Grant 收发时序。
+    classic_pitfall: |
+      MSHR 合并逻辑漏判同块在途 Acquire，或替换选路未锁定正在等待 Grant 的槽位而触发同块 Release。
+    violation_severity_hint: critical
+    best_layer: formal
+    source_ref: TileLink Spec 1.8.1/1.9.3 TL-C 事务不变量
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；地址 {addr} 仍在等待 Grant 时又发射了 {dup_tx}。
+      请确认补齐同块在途互斥门控，或书面豁免 {id}。
+
+  - id: L-TL-PENDING-REL-01
+    pack: tilelink
+    version: "0.1.0"
+    title: Release 等待 ReleaseAck 期间主端不得发同块 ProbeAck
+    applies_when:
+      - 模块作为 TL-C Master 处理 Release 与 B 通道 Probe 并发
+    statement: |
+      一旦主端发出 Release/ReleaseData，在收到匹配的 D 通道 ReleaseAck 之前，绝不得针对同一
+      缓存块发出 ProbeAck/ProbeAckData（避免在从端尚未确认旧写回前提前应答探测）。
+    formal_hint: |
+      (pending_release_ack(block)) |-> (!probe_ack_fire(block))
+    exceptions_and_waivers:
+      - 模块不作为 TL-C Master
+    trigger_recipe: |
+      1. 触发 Release/ReleaseData 后暂缓返回 ReleaseAck；
+      2. 立刻在 B 通道向同一块注入 ProbeBlock/ProbePerm；
+      3. 验证在 ReleaseAck 到达前 C 通道不发出 ProbeAck，且 ReleaseAck 到达后正确完成探测响应。
+    observation_points: |
+      C 通道 Release/ProbeAck、B 通道 Probe 与 D 通道 ReleaseAck 的严格先后时序。
+    classic_pitfall: |
+      Probe 直接命中阵列发现已无效即立刻回 ProbeAck(NtoN)，忘记检查写回通道中仍有未获 ReleaseAck 的同块释放。
+    violation_severity_hint: critical
+    best_layer: formal
+    source_ref: TileLink Spec 1.8.1/1.9.3 TL-C 事务不变量
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；地址 {addr} 未收 ReleaseAck 前已发出 ProbeAck。
+      请确认补齐 ReleaseAck 等待阻塞，或书面豁免 {id}。
+
+  - id: L-TL-PENDING-PROBE-01
+    pack: tilelink
+    version: "0.1.0"
+    title: Probe 等待 ProbeAck 期间从端不得发同块 Grant
+    applies_when:
+      - 模块作为 TL-C Manager/Slave 向多个客户端发出 Probe 并授予 Grant
+    statement: |
+      从端向持有副本的客户端发出 Probe 后，在收齐全部预期 ProbeAck/ProbeAckData 之前，
+      绝不得向另一请求者发出同块的冲突 Grant/GrantData。
+    formal_hint: |
+      (pending_probe_ack(block)) |-> (!grant_fire(block))
+    exceptions_and_waivers:
+      - 模块不作为 TL-C Manager
+    trigger_recipe: |
+      客户端 0 持有目标块，客户端 1 发起 Acquire 触发对客户端 0 的 Probe；暂缓客户端 0 返回 ProbeAck，
+      确认 D 通道在收到全部 ProbeAck 前不发出给客户端 1 的 Grant。
+    observation_points: |
+      B 通道 Probe、C 通道 ProbeAck 以及 D 通道 Grant 的严格顺序与数据一致性。
+    classic_pitfall: |
+      多客户端探测计数或位图少减/提前归零，导致第二个脏数据 ProbeAckData 尚未返到就先授予了新请求者旧数据。
+    violation_severity_hint: critical
+    best_layer: formal
+    source_ref: TileLink Spec 1.8.1/1.9.3 TL-C 事务不变量
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；地址 {addr} 尚未收齐 ProbeAck 即发出 Grant({actual})。
+      请确认修复探测收集完成门控，或书面豁免 {id}。
+
+  - id: L-TL-PENDING-GACK-01
+    pack: tilelink
+    version: "0.1.0"
+    title: Grant 等待 GrantAck 期间从端不得发同块 Probe
+    applies_when:
+      - 模块作为 TL-C Manager/Slave 发送 Grant/GrantData 并接收 E 通道 GrantAck
+    statement: |
+      从端发出 Grant/GrantData 后，在收到匹配 sink 的 E 通道 GrantAck 之前，绝不得针对同一
+      缓存块发出新的 Probe（确保客户端已登记新权限后才可回收）。
+    formal_hint: |
+      (pending_grant_ack(block)) |-> (!probe_fire(block))
+    exceptions_and_waivers:
+      - 模块不作为 TL-C Manager
+    trigger_recipe: |
+      发出 Grant 后暂缓 E 通道 GrantAck，立即让另一客户端或下游触发同块 Probe，
+      验证 B 通道阻塞至 GrantAck 到达后才发射 Probe。
+    observation_points: |
+      D 通道 Grant、E 通道 GrantAck（含 sink 匹配）与 B 通道 Probe 的发射拍点。
+    classic_pitfall: |
+      目录在发出 Grant 同拍就释放了等待保护位（未等 E 通道 GrantAck），导致 Probe 抢在客户端登记权限前到达。
+    violation_severity_hint: critical
+    best_layer: formal
+    source_ref: TileLink Spec 1.8.1/1.9.3 TL-C 事务不变量
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；地址 {addr}（sink={sink}）未收 GrantAck 即发出 Probe。
+      请确认保持 GrantAck 等待门控至 E 通道握手，或书面豁免 {id}。
+
+  - id: L-TL-BEAT-STAB-01
+    pack: tilelink
+    version: "0.1.0"
+    title: 突发消息的多拍控制字段保持稳定且拍数/对齐合法
+    applies_when:
+      - 任意 TileLink 通道传输多拍突发消息（data width < 2^size）
+    statement: |
+      同一多拍消息从首拍至末拍期间，所有消息级控制字段（opcode、param、size、source/sink、address）
+      必须保持不变；总拍数必须精确等于 `ceil(2^size / beatBytes)`；地址须按 `2^size` 自然对齐；
+      且中间拍不得提前把整条突发当成完整消息对外拉高单拍完成/响应标志。
+    formal_hint: |
+      (in_burst && valid) |-> ($stable({opcode,param,size,source,address}) && beat_cnt <= expected_beats)
+    exceptions_and_waivers:
+      - 接口仅支持单拍消息（beatBytes >= 2^size，标明最大 size）
+    trigger_recipe: |
+      发起多拍突发消息并在 beat 间随机插入 valid 气泡与下游 ready=0 反压；
+      核对各 beat 控制字段一致性、精确 beat 数以及最终响应仅在收齐后发射。
+    observation_points: |
+      每拍握手的 opcode/param/size/source/address/corrupt/data、beat 计数以及下游完成脉冲拍点。
+    classic_pitfall: |
+      多拍写/释放缓冲在收到首拍后就提前置起响应 valid；或在反压拍切换了 source/address 字段。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: TileLink Spec 1.8.1/1.9.3 突发传输规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；突发 {tx} 在 beat {beat} 出现字段跳变/提前完成/拍数错误（{actual}）。
+      请确认修复突发计数与字段锁存，或书面豁免 {id}。
+
+  - id: L-TL-ERR-PROP-01
+    pack: tilelink
+    version: "0.1.0"
+    title: denied 与 corrupt 错误合法性及透传不得被吞没
+    applies_when:
+      - TileLink D/C 通道包含 `denied` 或 `corrupt` 信号
+    statement: |
+      按 TileLink 规范，带数据响应若置位 `denied=1` 则必须同时置位 `corrupt=1`；
+      无数据的确认类消息（如 Grant 无数据、ReleaseAck）不得违规置位非法组合；
+      且上游/下游接收到的 `denied`/`corrupt` 不得在转发、缓冲或合并时被静默清零。
+    formal_hint: |
+      (d_valid && d_denied && d_has_data) |-> d_corrupt
+    exceptions_and_waivers:
+      - 协议明确为无数据纯确认且不含 corrupt 信号
+    trigger_recipe: |
+      逐一注入 denied=1/corrupt=1（含单 beat 与多拍中仅末拍 corrupt=1），
+      检查输出组合合法性以及端到端错误透传结果。
+    observation_points: |
+      各拍 `denied`、`corrupt`、`opcode`（有无数据）以及下游/上级收到的异常标志。
+    classic_pitfall: |
+      只检查首拍 corrupt 忽略末拍 corrupt；或设了 `denied=1` 却漏置 `corrupt=1` 触发 VIP/断言违例。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: TileLink Spec 1.8.1/1.9.3 错误编码规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；响应 {tx} 违背 denied/corrupt 规范或丢失错误（{actual}）。
+      请确认修复错误位组合与多拍累积，或书面豁免 {id}。
+
+  - id: L-TL-ID-UNIQUE-01
+    pack: tilelink
+    version: "0.1.0"
+    title: 在途 source/sink ID 唯一且掩码合法
+    applies_when:
+      - 模块作为 TileLink Master 分配 `source`、作为 Manager 分配 `sink`，或生成 A 通道 `mask`
+    statement: |
+      在同一时刻所有未完成事务之间，已分配的 `source`（或 `sink`）ID 必须唯一且不越界；
+      只有在收到最终完成握手后才可复用该 ID；写掩码 `mask` 不得置位超出 `address` 与 `size` 所覆盖的字节通道，
+      且请求地址必须按 `2^size` 自然对齐（对齐与掩码须与协议监视器 `full_mask` 计算完全一致）。
+    formal_hint: |
+      (new_tx_fire) |-> !(new_tx_id in inflight_ids);
+      (a_mask & ~legal_mask(a_addr, a_size)) == 0
+    exceptions_and_waivers:
+      - 协议明确允许特定同 source 有序流水队列（须附有序性证明）
+    trigger_recipe: |
+      1. 并发打满在途事务并暂缓响应以观测 source/sink 分配序列，验证零重复且满后正确阻塞；
+      2. 覆盖不同亚字宽 `size` 与对齐偏移，验证 `a_mask` 不越出合法字节通道。
+    observation_points: |
+      并发在途 `source`/`sink` 集合、复用拍点、以及 `a_addr`/`a_size`/`a_mask` 组合。
+    classic_pitfall: |
+      ID 宽度截断导致高位复用撞号；或在释放前 1 拍就提前回收 ID；或部分写未按低位地址偏移生成 `mask`。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: TileLink Spec 1.8.1/1.9.3 ID 与掩码规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；并发 ID {id_val} 冲突或掩码 {mask} 越界（addr={addr}, size={size}）。
+      请确认修复 ID 生命周期或掩码生成，或书面豁免 {id}。
+
+  - id: L-TL-PERM-TRANS-01
+    pack: tilelink
+    version: "0.1.0"
+    title: TL-C 权限转移 param 编码（Grow/Cap/Prune/Report）须严格合法
+    applies_when:
+      - 模块实现 TL-C 缓存权限（None/Branch/Trunk，即 N/B/T）的 Acquire/Probe/Release/Grant/ProbeAck 消息
+    statement: |
+      所有 TL-C 权限转移编码必须严格符合规范：`Acquire` 仅发 `Grow`（NtoB/NtoT/BtoT）；
+      `Probe`/`Grant` 仅发 `Cap`（toT/toB/toN）；`Release`/`ProbeAck` 仅发 `Prune` 或 `Report` 且与当前持有权限自洽，
+      严禁发出非法保留编码或声明无数据的降级却隐含修改丢失。
+    formal_hint: |
+      (tlc_msg_fire) |-> legal_tlc_param(channel, opcode, param, prev_perm)
+    exceptions_and_waivers:
+      - 非 TL-C（TL-UL/TL-UH）接口
+    trigger_recipe: |
+      遍历 N/B/T 三态下的 Acquire、Probe、Voluntary Release 与脏/净写回路径，
+      逐笔核对 `opcode`、`param` 与前后权限状态转移矩阵是否严格匹配规范。
+    observation_points: |
+      A/B/C/D 通道的 `opcode`、`param` 以及对应缓存块权限前后状态。
+    classic_pitfall: |
+      持有 T 干净态收到 Probe(toN) 或 Release 时混淆 `TtoN` 与 `NtoN`，导致 Manager 权限账本失步。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: TileLink Spec 1.8.1/1.9.3 权限编码规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；状态 {prev} 下通道 {chan} 发出非法转移 {opcode}/{param}。
+      请确认对齐 TL-C 权限转移表，或书面豁免 {id}。
+
+  - id: L-TL-RELEASE-ORDER-01
+    pack: tilelink
+    version: "0.1.0"
+    title: 无数据 Release 不得覆盖脏写回且 ReleaseData 完整后再复用块
+    applies_when:
+      - 模块处理 TL-C Release 与 ReleaseData（含 C 通道写入缓存或下游）
+    statement: |
+      干净行的无数据 `Release` 不得错误清掉仍在途的脏 `ReleaseData` 或覆写已更新的同址数据；
+      `ReleaseData` 必须完整接收全部 beat 后再发 `ReleaseAck`，且 `ReleaseAck` 返回前不得丢失数据或让旧态污染新 `Acquire`。
+    formal_hint: |
+      (release_data_fire) |-> (all_beats_received_before_release_ack)
+    exceptions_and_waivers:
+      - 模块不处理 C 通道 Release
+    trigger_recipe: |
+      先发脏 `ReleaseData`（多拍插入气泡），紧接测试同址净 `Release` / 新 `Acquire` 边界，
+      核对 `ReleaseAck` 发射时机以及最终从端/主存保存的数据是否为最新脏数据。
+    observation_points: |
+      C 通道 Release/ReleaseData 各 beat、D 通道 ReleaseAck 拍点、以及后续同址 Acquire/Get 读回值。
+    classic_pitfall: |
+      C 通道首拍就拉高 ReleaseAck；或无数据 Release 误置写使能覆盖同槽最新脏数据。
+    violation_severity_hint: critical
+    best_layer: ut
+    source_ref: TileLink Spec 1.8.1/1.9.3 Release 语义
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；Release 序列 {scenario} 出现提前 ReleaseAck 或数据丢失（{actual}）。
+      请确认修复释放确认门控与写使能条件，或书面豁免 {id}。
+
+  - id: L-TL-ATOMIC-ALU-01
+    pack: tilelink
+    version: "0.1.0"
+    title: TL-UH 原子操作（Arithmetic/Logical/Intent）须保证原子读改写与错误透传
+    applies_when:
+      - 模块支持 TL-UH 的 `ArithmeticData`、`LogicalData` 或 `Intent` 消息
+    statement: |
+      原子操作必须返回修改前的旧值并原子写入按 `param` 计算的新值（含正确字节掩码与有/无符号比较）；
+      执行期间不得被并发读写插队撕裂；遇到 `denied`/`corrupt` 错误时不得静默写入错误值并回无错响应。
+    formal_hint: |
+      (tl_atomic_fire) |-> (resp_data == old_val && next_mem == alu_op(old_val, op_data, param))
+    exceptions_and_waivers:
+      - 不支持 TL-UH 原子消息的接口
+    trigger_recipe: |
+      遍历 Arithmetic（MIN/MAX/MINU/MAXU/ADD）与 Logical（XOR/OR/AND/SWAP）及边界极值，
+      并发叠加普通读/写与错误注入，核对返回旧值与最终内存新值。
+    observation_points: |
+      D 通道 `AccessAckData` 返回数据、`denied`/`corrupt`，以及紧随其后的普通读回值。
+    classic_pitfall: |
+      有符号与无符号 MIN/MAX 符号扩展错；或 `AccessAckData` 返回的是修改后新值而非旧值。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: TileLink Spec 1.8.1/1.9.3 TL-UH 原子操作
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；原子操作 {op}/{param} 返回或写入错误（{actual}，期望 {expected}）。
+      请确认修复原子运算与错误拦截，或书面豁免 {id}。
+
+  - id: L-TL-SINK-MATCH-01
+    pack: tilelink
+    version: "0.1.0"
+    title: E 通道 GrantAck 的 sink 须精确匹配未结清 Grant 且异常值不误释放
+    applies_when:
+      - 模块作为 TL-C Manager 维护 `sink` 表并接收 E 通道 `GrantAck`
+    statement: |
+      收到 `GrantAck` 时必须严格按 `sink` 匹配对应处于等待 GrantAck 态的事务槽；
+      重复或未分配的 `sink` 不得误释放其他活跃槽，也不得造成 `sink` 计数器下溢。
+    formal_hint: |
+      (grant_ack_fire && sink_not_pending(sink)) |=> $stable(all_pending_grant_slots)
+    exceptions_and_waivers:
+      - 上游经正式协议监视器保证永不产生非法/重复 GrantAck（须附验证或上游证据）
+    trigger_recipe: |
+      并发发出 2+ 笔不同 `sink` 的 Grant，乱序返回 `GrantAck`（含边界重复或未知 sink 诊断探针），
+      验证精确释放对应槽位且不影响其他等待槽。
+    observation_points: |
+      各活跃槽位状态、等待 GrantAck 计数、以及随后的同块 Probe 放行时机。
+    classic_pitfall: |
+      忽略 `sink` 高位仅用低位索引导致错释放兄弟槽；或对重复 `GrantAck` 未门控 pending 标志导致计数下溢。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: TileLink Spec 1.8.1/1.9.3 E 通道规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；GrantAck(sink={sink}) 误释放或计数异常（{actual}）。
+      请确认补齐 sink 全宽匹配与 pending 门控，或书面豁免 {id}。
+
+  - id: L-TL-DENIED-CORRUPT-DATA-01
+    pack: tilelink
+    version: "0.1.0"
+    title: denied 与 corrupt 按通道/有无数据严格配对合规
+    applies_when:
+      - 模块作为 TileLink 桥接、从端或监视对象生成/转发含 `denied`/`corrupt` 的 A/B/C/D 通道消息
+    statement: |
+      无数据载荷的消息（如 `AccessAck`、`HintAck`、`ReleaseAck`）不得非法置位 `corrupt=1`；
+      带数据的读/获取响应若置位 `denied=1` 须同步置位 `corrupt=1`，且 `PutFullData`/`PutPartialData`
+      若 `corrupt=1` 须按规范拒写或传播损坏而不静默固化为干净数据。
+    formal_hint: |
+      (!has_data(msg)) |-> (!msg.corrupt);
+      (d_denied && has_data(d_opcode)) |-> d_corrupt
+    exceptions_and_waivers:
+      - 不含 `corrupt`/`denied` 信号的精简内部通道
+    trigger_recipe: |
+      逐一驱动 `AccessAck`/`AccessAckData`/`Grant`/`GrantData`/`ReleaseAck` 与带 `corrupt` 的写请求，
+      按 `TLMonitor` 同等规则检验 `denied` 与 `corrupt` 组合合法性及写入抑制。
+    observation_points: |
+      各通道 `opcode`、`denied`、`corrupt` 组合以及目标存储内容变化。
+    classic_pitfall: |
+      桥接错误分支将无数据 `AccessAck` 也置 `corrupt=1`，或处理带 `corrupt` 的 `Put` 仍落盘数据。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: TileLink 协议监视器（TLMonitor）错误组合规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；消息 {opcode} 出现非法 denied={denied}/corrupt={corrupt} 组合。
+      请确认按有无数据规范门控错位，或书面豁免 {id}。
+
+  - id: L-TL-MULTIBEAT-MASK-01
+    pack: tilelink
+    version: "0.1.0"
+    title: 多拍 PutPartialData/Get 掩码子范围合法且与 beatBytes 对齐
+    applies_when:
+      - 模块发射或接收大于总线宽度的多拍突发 `PutFullData`/`PutPartialData`/`Get`
+    statement: |
+      `PutFullData`/`Get` 每拍 `mask` 必须全置对应总线字节通道；`PutPartialData` 的 `mask` 必须落在
+      本拍 `address` 与 `size` 覆盖的有效字节内，多拍总计数与 `2^size / beatBytes` 严格一致且无多余尾拍。
+    formal_hint: |
+      (a_opcode == PutFullData || a_opcode == Get) |-> (a_mask == full_beat_mask(a_addr, a_size))
+    exceptions_and_waivers:
+      - 仅支持单拍且总线位宽大于等于最大 `size` 的端口
+    trigger_recipe: |
+      构造 2/4/8 拍 `PutFullData`、`PutPartialData`（稀疏与单字节掩码）及 `Get`，
+      插入反压逐拍校验 `mask`、地址对齐、beat 计数与目标内存字节。
+    observation_points: |
+      每拍 `a_mask`/`a_address`/`a_size`/`a_data` 与存储逐字节回读对比。
+    classic_pitfall: |
+      `PutFullData` 在亚总线宽度边界误沿用部分写掩码，或 `PutPartialData` 遗留上笔请求高位 mask。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: TileLink 多拍掩码与对齐约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；多拍消息 {opcode} 第 {beat} 拍掩码={mask} 违规。
+      请确认对齐 full_mask 计算与突发计数，或书面豁免 {id}。

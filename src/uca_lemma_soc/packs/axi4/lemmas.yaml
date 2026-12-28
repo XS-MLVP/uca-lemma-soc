@@ -1,0 +1,442 @@
+# AXI4 Protocol Constraint Lemmas (axi4@0.1.0)
+# Distilled from public AXI4 protocol concepts (original wording, no verbatim copyrighted text).
+
+lemmas:
+  - id: L-AXI-RESP-HOLD-01
+    pack: axi4
+    version: "0.1.0"
+    title: 各通道握手反压期间控制与数据字段保持稳定且无死锁依赖
+    applies_when:
+      - 模块包含 AXI4 的 AW/W/B/AR/R 任意独立握手通道
+    statement: |
+      任一通道在 VALID=1 且 READY=0 的反压期间，VALID 与全部伴随地址、ID、长度、属性、数据及 LAST 信号
+      必须保持逐位稳定直至 READY=1；写响应 B 的发起不得非法依赖 AWVALID/WVALID 等待 READY（防死锁）；
+      一旦断言 READY 亦不得无握手提前撤回（按合规稳态握手约束），`ARESETn` 有效期间全部 `*VALID` 须强制为 0。
+    formal_hint: |
+      (ch_valid && !ch_ready && !reset) |=> (ch_valid && $stable(ch_payload))
+    exceptions_and_waivers:
+      - 协议变体明确声明非标准可撤回握手（须附下游证据）
+    trigger_recipe: |
+      分别拉低 AW/W/AR/R/B 通道 READY 多拍，同时在源端注入新请求与状态扰动，逐拍校验 VALID 与载荷稳定性；
+      并验证 AW 先于 W 与 W 先于 AW 两种到达顺序均不死锁。
+    observation_points: |
+      各通道 VALID、READY、ID、ADDR、LEN、SIZE、BURST、CACHE、STRB、DATA、RESP、LAST。
+    classic_pitfall: |
+      反压时组合逻辑切换仲裁赢家；或从端强制要求 AW 与 W 必须同拍到达才置起 READY。
+    violation_severity_hint: high
+    best_layer: formal
+    source_ref: AXI4 握手与死锁自由原则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；通道 {chan} 在 READY=0 期间跳变字段 {fields}（或序依赖死锁）。
+      请确认修复寄存保持/通道解耦，或书面豁免 {id}。
+
+  - id: L-AXI-ID-ORDER-01
+    pack: axi4
+    version: "0.1.0"
+    title: 同 ID 响应严格保序且 ID 位宽不截断错配
+    applies_when:
+      - 模块支持多笔未完成 AXI4 读写并携带 AWID/BID 或 ARID/RID
+    statement: |
+      相同 ID 的多笔未完成读/写事务，其 R/B 响应必须按发射顺序返回（不得乱序或错槽）；
+      ID 字段在经过内部映射/扩展/缩窄时不得截断高位造成不同事务撞号，常量 ID 模式下也须维持精确顺序映射，
+      且独立读写通道的伴随选通字段不得跨通道错配。
+    formal_hint: |
+      (same_id(tx1, tx2) && issue_time(tx1) < issue_time(tx2)) |-> (resp_order(tx1) < resp_order(tx2))
+    exceptions_and_waivers:
+      - 单在途（outstanding=1）或明确忽略 ID 仅靠单口串行的极简接口
+    trigger_recipe: |
+      1. 使用相同 ID 连续发射 ≥2 笔不同地址/数据的读或写（含常量 ID 边界），乱序/背压回填验证按序回收；
+      2. 使用仅最高 ID 位不同的两笔请求并发发射，确认不发生 ID 截断混槽。
+    observation_points: |
+      AWID/ARID 与 BID/RID 配对、返回顺序、读回数据与目标槽匹配情况。
+    classic_pitfall: |
+      读侧 RID 映射误引用写侧常量 AWID 配置；或高位 ID 截断导致两笔并发请求覆写同一队列槽。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: AXI4 事务 ID 保序原则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；ID={id_val} 响应错序/错槽/丢事务（实测 {actual}）。
+      请确认修复 ID 映射与位宽，或书面豁免 {id}。
+
+  - id: L-AXI-ATTR-CACHE-01
+    pack: axi4
+    version: "0.1.0"
+    title: AxCACHE 中 Device 与不可修改属性不得被错误抬升
+    applies_when:
+      - 模块生成或转换 AXI4 AxCACHE（Bufferable/Modifiable/Allocate）属性（尤其桥接器）
+    statement: |
+      对于来自上游的 Device/非可修改/严格有序读写请求，输出 AXI4 的 `AxCACHE` 必须保留不可修改属性
+      （`Modifiable=0` 等），不得被默认硬编码成可修改/可缓存/可缓冲普通内存。
+    formal_hint: |
+      (upstream_is_device(req)) |-> (axcache_modifiable(req) == 0)
+    exceptions_and_waivers:
+      - 明确为纯内存且不承担 Device/MMIO 流量的专用通道（须附地址映射证明）
+    trigger_recipe: |
+      逐一注入 Device-nGnRnE、Device-nGnRE、Non-cacheable、Cacheable 等属性请求，
+      核对输出 AW/AR 通道的 `AxCACHE`、`AxPROT` 与并发拆合行为。
+    observation_points: |
+      输入属性编码与输出 `AWCACHE`/`ARCACHE`/`AWPROT`/`ARPROT` 及是否发生非法合并拆分。
+    classic_pitfall: |
+      桥接器只按地址或常量填 `AxCACHE`，漏掉上游 Device 标志，导致 `Modifiable=1` 破坏 MMIO 语义。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: AXI4 内存属性传递原则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；上游属性 {src_attr} 被输出为 {actual_axcache}（误置可修改/缓冲）。
+      请确认修正属性映射表，或书面豁免 {id}。
+
+  - id: L-AXI-BURST-STRB-01
+    pack: axi4
+    version: "0.1.0"
+    title: 突发长度、WRAP/INCR 对齐、WSTRB 与 LAST 严格一致
+    applies_when:
+      - 模块发射或接收 AXI4 突发传输（W/R 通道含 LAST、LEN、SIZE、BURST、WSTRB）
+    statement: |
+      每次突发传输的真实 beat 数必须严格等于 `AxLEN + 1`，且仅在末拍置位 `WLAST`/`RLAST`；
+      `WSTRB` 必须与起始地址偏移、`AxSIZE` 及突发地址回绕/递增一致（尤其 `WRAP` 与非对齐窄写）。
+    formal_hint: |
+      (beat_idx == axlen) |-> last;
+      (beat_idx < axlen) |-> !last
+    exceptions_and_waivers:
+      - 接口明确仅允许固定单拍传输（AxLEN 恒 0 且已验证）
+    trigger_recipe: |
+      分别测试单拍、多拍 INCR、WRAP 边界回绕、以及非对齐窄宽度写入（逐字节偏移），
+      检查每拍 `WSTRB`、总拍数以及 `WLAST`/`RLAST` 位置。
+    observation_points: |
+      每拍 `WDATA`/`WSTRB`/`WLAST` 或 `RDATA`/`RLAST` 以及与 `AxADDR`/`AxLEN`/`AxSIZE`/`AxBURST` 的核对。
+    classic_pitfall: |
+      WRAP 边界未回绕到对齐基址；或单拍取消后多发/少发 `WLAST` 造成从端突发帧错位死锁。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: AXI4 突发与选通约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；突发参数 {params} 下出现 beat/LAST/WSTRB 错误（{actual}）。
+      请确认修正突发计数与选通计算，或书面豁免 {id}。
+
+  - id: L-AXI-ERR-PRESERVE-01
+    pack: axi4
+    version: "0.1.0"
+    title: RRESP/BRESP 错误响应不得被静默吞没或改成 OKAY
+    applies_when:
+      - 模块接收或转发 AXI4 读响应 `RRESP` 或写响应 `BRESP`（含桥接至其他总线）
+    statement: |
+      下游返回的 `SLVERR` 或 `DECERR` 在经缓冲、多拍归并或协议转换时必须如实向上游上报为对应错误，
+      绝不得因默认值、无错标志覆盖（如 write-no-error 配置误用）或仅采首拍而被改成 `OKAY`。
+    formal_hint: |
+      (downstream_err_resp) |-> eventually(upstream_err_reported)
+    exceptions_and_waivers:
+      - 明确按架构规定屏蔽特定地址段错误且有独立规范证据
+    trigger_recipe: |
+      分别在单拍读写与多拍突发（仅末拍错误）注入 `SLVERR` 与 `DECERR`，并覆盖错误配置开关组合，
+      确认上游精准收到错误状态而非 `OKAY`。
+    observation_points: |
+      下游 `RRESP`/`BRESP` 与上游对应响应错误码、多拍累积结果。
+    classic_pitfall: |
+      将写通道的 `no_error` 优化开关误接至读响应路径，导致 AXI 读错误被静默翻译为 `OKAY`。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: AXI4 错误响应保真原则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；下游响应 {down_resp} 被上游观测为 {up_resp}（错误丢失）。
+      请确认修复错误透传与多拍归并，或书面豁免 {id}。
+
+  - id: L-AXI-CANCEL-FIFO-01
+    pack: axi4
+    version: "0.1.0"
+    title: 被取消的写事务必须同步清理配对 AW/W/WID 队列
+    applies_when:
+      - 模块在写地址与写数据间维护配对队列/FIFO（如 AW/WID 队列）并支持写数据取消或异常终止
+    statement: |
+      当某笔写事务在发出前或传输中被取消/中止时，必须同步清理所有配对的写地址/写数据/WID 跟踪项，
+      防止后续写数据误配对到已取消写地址，或单拍 flit 错误分裂为多 beat 写入。
+    formal_hint: |
+      (write_cancelled(tx)) |=> (!orphaned_wid_entry(tx) && !phantom_aw_completed(tx))
+    exceptions_and_waivers:
+      - 接口无取消机制且已接受 AW 必完成对应 W 突发
+    trigger_recipe: |
+      1. 发起写事务 A 后在写数据尚未发送完成前触发取消；
+      2. 紧跟发起合法写事务 B；
+      3. 核对输出 AW/W 配对数量、beat 数、地址与数据是否严格仅对应事务 B。
+    observation_points: |
+      取消前后的 AW/W 握手计数、WDATA/WSTRB/WLAST 与事务 B 源数据的逐拍核对。
+    classic_pitfall: |
+      取消路径只清了主状态机 valid，漏出队/漏清 WID FIFO，使下一笔 W 数据被当成前序已取消写的数据发出。
+    violation_severity_hint: high
+    best_layer: formal
+    source_ref: AXI4 写通道取消与配对守恒经验
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；取消事务 {cancelled} 后后续事务 {next_tx} 出现错配/多 beat（{actual}）。
+      请确认同步清理配对 AW/W/WID 队列，或书面豁免 {id}。
+
+  - id: L-AXI-EXCL-01
+    pack: axi4
+    version: "0.1.0"
+    title: AxLOCK 独占读写须正确返回 EXOKAY/OKAY 且并发普通写破坏保留
+    applies_when:
+      - 模块支持 AXI4 独占访问（`AxLOCK=1` 与 `RRESP/BRESP=EXOKAY`）
+    statement: |
+      独占读须建立对应地址/ID 监控器并返回 `EXOKAY`；在独占写到达前若存在对重叠地址的普通写或其他主端独占写，
+      独占写必须失败返回 `OKAY` 且**不得修改内存**；成功独占写须返回 `EXOKAY` 并清除保留；
+      任何非独占普通读写事务（`AxLOCK=0`）严禁非法返回 `EXOKAY`。
+    formal_hint: |
+      (excl_write_interfered) |-> (bresp == OKAY && mem_unchanged)
+    exceptions_and_waivers:
+      - 不支持独占监控器的从端（须验证独占读返回 `OKAY` 而非错误）
+    trigger_recipe: |
+      1. 独占读后无干扰独占写验证 `EXOKAY` 且写入生效；
+      2. 独占读与独占写间插入同址普通写或他 ID 独占写，验证返回 `OKAY` 且原内存未被修改；
+      3. 连续两次独占写验证第二次失败。
+    observation_points: |
+      `RRESP`/`BRESP`（区分 `OKAY`/`EXOKAY`）、目标内存回读值以及保留清除行为。
+    classic_pitfall: |
+      独占写失败时仍误按普通写把数据落入阵列；或未将普通写地址与独占监控器区间比对。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: AXI4 独占访问监控规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；独占场景 {scenario} 响应或内存异常（{actual}）。
+      请确认修复独占监控与失败写抑制，或书面豁免 {id}。
+
+  - id: L-AXI-NARROW-ADDR-01
+    pack: axi4
+    version: "0.1.0"
+    title: 窄突发传输（AxSIZE < 总线宽度）须按 beat 递增字节通道与 WSTRB
+    applies_when:
+      - 模块发射或接收窄于数据总线位宽的 AXI4 突发传输（含宽窄桥接器）
+    statement: |
+      当 `2^AxSIZE < dataBytes` 且 `AxLEN > 0` 时，每个连续 beat 的有效字节通道必须随递增（或 WRAP 回绕）
+      地址移位切换，且读/写数据须放在对应字节通道上，不得始终固定在最低字节通道重复覆盖。
+    formal_hint: |
+      (narrow_burst && beat_fire) |-> (wstrb_matches_beat_lane(beat_addr, axsize))
+    exceptions_and_waivers:
+      - 明确仅支持全宽对齐单拍/突发传输（须附契约限制）
+    trigger_recipe: |
+      以 1B/2B/4B 宽度在 8B/16B/32B 总线上发起 INCR 与 WRAP 多拍窄读写（覆盖非零起始偏移），
+      逐拍核对 `WSTRB` 移位轨迹、返回字节位置及目标存储逐字节内容。
+    observation_points: |
+      逐拍 `WDATA`/`WSTRB`/`RDATA` 与对应字节偏移内存镜像对比。
+    classic_pitfall: |
+      始终用 `AxADDR` 起始偏移计算全部拍的 `WSTRB` 而忘记每拍递增 `2^AxSIZE`。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: AXI4 窄突发字节通道规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；窄突发 beat {beat} 字节通道/WSTRB 错误（{actual}）。
+      请确认修复逐拍地址与通道移位逻辑，或书面豁免 {id}。
+
+  - id: L-AXI-PROT-PRIV-01
+    pack: axi4
+    version: "0.1.0"
+    title: AxPROT 特权/安全/指令属性须完整保真传递
+    applies_when:
+      - 模块透传、桥接或检查 `AWPROT`/`ARPROT`（Privileged/Non-secure/Instruction）
+    statement: |
+      `AxPROT` 三位属性（特权级、安全态、指令/数据）在穿越桥接/互联时必须准确保持，不得默认硬编码为 0
+      或将指令取指与数据读写属性混淆（造成安全/特权过滤绕过或误拒绝）。
+    formal_hint: |
+      (bridge_tx) |-> (out_axprot == mapped_prot(in_attr))
+    exceptions_and_waivers:
+      - 接口无安全/特权区分且上游明确接受常量 `AxPROT`（须附系统集成证据）
+    trigger_recipe: |
+      穷举 `AxPROT` 3-bit 全部 8 种组合穿过待测模块/桥接，核对下游输出与权限拒绝响应。
+    observation_points: |
+      输入属性与输出 `AWPROT`/`ARPROT` 及对应 `SLVERR`/`DECERR` 拦截结果。
+    classic_pitfall: |
+      把 `ARPROT` 写死成 `3'b000` 导致安全域或指令属性丢失。
+    violation_severity_hint: medium
+    best_layer: ut
+    source_ref: AXI4 AxPROT 访问属性原则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；输入属性 {inp} 输出 AxPROT 失真为 {actual}。
+      请确认透传全部 AxPROT 属性位，或书面豁免 {id}。
+
+  - id: L-AXI-EARLY-BRESP-01
+    pack: axi4
+    version: "0.1.0"
+    title: 写响应 BVALID 仅可在 AW 与全部 W beats（含 WLAST）完成后发出
+    applies_when:
+      - 模块作为 AXI4 从端/桥接端产生 B 通道写响应
+    statement: |
+      对于每一笔写事务，从端绝不得在收到对应 `AW` 握手之前、或在尚未收齐含 `WLAST=1` 的全部 `W` beats 之前
+      提前置起 `BVALID`；突发写完成总数须与已发 `B` 响应总数严格守恒。
+    formal_hint: |
+      (bvalid && b_fire) |-> (aw_done_for_tx && wlast_done_for_tx)
+    exceptions_and_waivers:
+      - 无 B 通道生成能力的纯 Master 模块
+    trigger_recipe: |
+      分别延迟 `AW`（W 先到）与延迟 `WLAST`（AW 先到、多拍插入气泡），验证 `BVALID` 严格等待双方就绪后才置起，
+      并在连续背靠背写与 B 反压下校验计数守恒。
+    observation_points: |
+      `AW`、`W`（含 `WLAST`）与 `B` 通道握手相对拍点及累计事务计数。
+    classic_pitfall: |
+      收到 `AW` 或首拍 `W` 就立即产生 `BVALID`，导致后续写出错无法反映且破坏内存可见序。
+    violation_severity_hint: critical
+    best_layer: ut
+    source_ref: AXI4 写响应完成序规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；写事务 {tx} 在 AW/WLAST 未完前已发出 BVALID（{actual}）。
+      请确认补齐双条件完成门控，或书面豁免 {id}。
+
+  - id: L-AXI-SPLIT-AWW-ONCE-01
+    pack: axi4
+    version: "0.1.0"
+    title: 拆分写事务每个子笔 AW 与 W 仅发一次且选通互不串扰
+    applies_when:
+      - 桥接器或主控将单笔上游写事务拆分为多笔 AXI4 子写事务
+    statement: |
+      上游单笔写事务拆分后，每一子笔的 AW 握手与对应全部 W beats（含 WLAST）必须严格恰好发射一次，
+      且独立 AW/W 通道的握手进度与字节选通互不串扰，不得因一通道先完成而重发另一通道。
+    formal_hint: |
+      (split_wr_subtx(i)) |-> (aw_fire_cnt(i) == 1 && wlast_fire_cnt(i) == 1)
+    exceptions_and_waivers:
+      - 无写拆分的直通接口（单拍/单事务一一对应）
+    trigger_recipe: |
+      对需要拆分为 ≥2 笔子写的请求分别拉低 AWREADY 与 WREADY（交错反压），
+      核对全部子笔的 AW 次数、W 拍数、WSTRB 与合并后写响应。
+    observation_points: |
+      每个子笔的 AW/W fire 计数、WSTRB/WDATA/WLAST 配对及上游单笔响应次数。
+    classic_pitfall: |
+      AW 与 W 独立发射状态机共用单一 `sent` 标志，导致 AW 先 fire 后把 W 重发或提前清空造成挂死。
+    violation_severity_hint: high
+    best_layer: formal
+    source_ref: AXI4 拆分写事务握手守恒原则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；拆分写子笔 {subtx} 出现 AW/W 重复发射或选通串扰（{actual}）。
+      请确认独立跟踪各子笔 AW/W 完成状态，或书面豁免 {id}。
+
+  - id: L-AXI-ILLEGAL-ADDR-TERM-01
+    pack: axi4
+    version: "0.1.0"
+    title: 非法或未解码地址访问须返回规范错误终结响应且不挂死
+    applies_when:
+      - 模块作为 AXI4 互连译码器、桥接器或从端接收任意地址范围读写
+    statement: |
+      当访问命中未映射、非法或越界地址区间时，模块必须由终结响应路径返回规范错误码（`DECERR`/`SLVERR`），
+      严禁静默返回 `OKAY`、吞没请求导致主端永久等待或遗留未结清写数据拍破坏后续帧对齐。
+    formal_hint: |
+      (illegal_or_unmapped_addr(req)) |-> eventually(resp_is_err(req) && burst_beats_consumed(req))
+    exceptions_and_waivers:
+      - 明确要求上游地址译码器预先拦截全部非法地址且附上游拦截证据
+    trigger_recipe: |
+      向各映射空洞、边界 ±1 字节与越界高位发起单拍及多拍读写（含 W 通道突发写），
+      检查是否消费完全部拍数并返回 `DECERR`/`SLVERR`，随后紧跟合法事务验证无帧错位。
+    observation_points: |
+      `RRESP`/`BRESP` 错误码、`RLAST` 拍数、W 通道接收完成情况及后续合法事务结果。
+    classic_pitfall: |
+      默认地址译码分支未产生 B/R 响应或提前回 B 漏吞剩余 W 拍，引发后续正常事务永久死锁。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: AXI4 非法地址终结响应约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；非法地址 {addr} 出现挂死或伪 OKAY（{actual}）。
+      请确认补齐错误终结响应与突发拍消费，或书面豁免 {id}。
+
+  - id: L-AXI-4KB-BOUND-01
+    pack: axi4
+    version: "0.1.0"
+    title: 任意 AXI4 突发传输地址跨度严禁跨越 4KB 边界
+    applies_when:
+      - 模块作为 AXI4 主控/桥接器生成或检查多拍突发传输地址
+    statement: |
+      任意一笔 AXI4 突发的全部地址范围 `[AxADDR, AxADDR + (AxLEN+1)*2^AxSIZE - 1]` 必须落在同一 4KB 对齐页内，
+      严禁跨越 4KB 地址边界；跨边界的上游大事务必须拆分为合法子突发。
+    formal_hint: |
+      (ax_fire) |-> (axaddr[ADDR_W-1:12] == last_byte_addr[ADDR_W-1:12])
+    exceptions_and_waivers:
+      - 明确仅产生单拍对齐访问且 `2^AxSIZE <= 4096` 的极简端口
+    trigger_recipe: |
+      构造起始地址靠近 `0xFFC0`/`0xFFF0`/`0x0FF8` 且长度足以越界的写与读请求（含位宽转换场景），
+      检查发射出的每笔突发末字节均未跨越 4KB 边界且总字节覆盖无漏无重。
+    observation_points: |
+      每笔 `AxADDR`、`AxLEN`、`AxSIZE` 计算出的首末字节页号及拆分后数据拼接完整性。
+    classic_pitfall: |
+      桥接器仅按缓存行或固定拍数拆分而忽略非对齐起始偏移，导致最后一拍越过 4KB 边界卡死互联。
+    violation_severity_hint: critical
+    best_layer: ut
+    source_ref: AMBA AXI4 4KB 地址边界规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；突发 addr={addr} len={len} size={size} 跨越 4KB 边界。
+      请确认在主控/桥接器按 4KB 边界拆分，或书面豁免 {id}。
+
+  - id: L-AXI-WRAP-RULES-01
+    pack: axi4
+    version: "0.1.0"
+    title: WRAP/FIXED 突发长度、对齐起始地址、回绕边界与 AxSIZE 合法性
+    applies_when:
+      - 模块发射或接收 AXI4 `WRAP`/`FIXED`/`INCR` 突发传输（含 `AxLEN`/`AxSIZE` 解码）
+    statement: |
+      `WRAP` 突发长度仅允许 2/4/8/16 拍（`AxLEN∈{1,3,7,15}`）且起始地址须按 `2^AxSIZE` 对齐，
+      地址到达上界后须精确回绕至 `floor(addr/total)*total`；`FIXED` 与 `WRAP` 不得超过 16 拍，
+      且任意突发 `2^AxSIZE` 严禁超过物理数据总线字节宽度。
+    formal_hint: |
+      (axburst == WRAP) |-> (axlen inside {1,3,7,15} && aligned(axaddr, axsize));
+      (axburst inside {FIXED, WRAP}) |-> (axlen <= 15)
+    exceptions_and_waivers:
+      - 仅支持 `INCR` 且已断言/门控拦截非法 `WRAP`/`FIXED` 编码的从端
+    trigger_recipe: |
+      遍历 `WRAP` 的 2/4/8/16 拍与非对齐起点内偏移、16 拍 `FIXED` 边界以及满位宽 `AxSIZE`，
+      逐拍核对地址回绕位置与字节通道映射。
+    observation_points: |
+      `AxBURST`/`AxLEN`/`AxSIZE`/`AxADDR`、内部逐拍访问地址序列以及回读数据顺序。
+    classic_pitfall: |
+      回绕边界掩码算错导致跳过首字或溢出到下一页；或误允许 `WRAP` 使用 8 位 `AxLEN > 15`。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: AMBA AXI4 突发编码与回绕边界规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；突发参数 {params} 违反 WRAP/FIXED/AxSIZE 约束（{actual}）。
+      请确认修复回绕掩码与长度/位宽校验，或书面豁免 {id}。
+
+  - id: L-AXI-WSTRB-ZERO-01
+    pack: axi4
+    version: "0.1.0"
+    title: 全零写选通拍（WSTRB=0）须合法握手完结且不修改目标存储
+    applies_when:
+      - 模块作为 AXI4 从端、桥接器或内存控制器接收 W 通道 `WSTRB` 写选通
+    statement: |
+      在 AXI4 中 `WSTRB` 全 0 的写数据拍属于合法传输：从端必须正常完成 `W` 握手（包括 `WLAST`）
+      并按期返回正常 `B` 响应，不得将其当作空拍忽略吞没引发挂死，亦不得修改任何内存字节。
+    formal_hint: |
+      (w_fire && wstrb == 0) |-> (mem_unchanged && burst_and_bresp_complete)
+    exceptions_and_waivers:
+      - 明确要求上游保证永不发 `WSTRB=0` 且无对应从端处理逻辑的私有简化接口
+    trigger_recipe: |
+      在单拍写与多拍突发写（分别置首拍、中拍、末拍与全拍）注入 `WSTRB=0` 并填非零垃圾 `WDATA`，
+      核对握手完成、`BRESP` 返回、内存零修改以及后续合法写帧对齐。
+    observation_points: |
+      `WREADY`/`WLAST`/`BVALID`/`BRESP` 完成情况以及目标内存哨兵值对比。
+    classic_pitfall: |
+      从端用 `|WSTRB` 门控 `WREADY` 或写完成计数，导致 `WSTRB=0` 拍卡死整条写通道。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: AMBA AXI4 全零 WSTRB 合法拍约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；`WSTRB=0` 拍（{case}）导致挂死或误改内存（{actual}）。
+      请确认解耦握手完成计数与字节写使能，或书面豁免 {id}。
+
+  - id: L-AXI-NO-WID-ORDER-01
+    pack: axi4
+    version: "0.1.0"
+    title: AXI4 禁写数据交织（无 WID）：W 序列须严格与 AW 发射序一致
+    applies_when:
+      - AXI4 主控/桥接器并发发射多笔未完成写事务（不含 AXI3 的 `WID` 交织信号）
+    statement: |
+      AXI4 已移除 `WID` 并禁止写数据交织：同一主端发往从端的写突发数据序列必须严格遵循对应 `AW` 地址握手顺序
+      连续发完一笔（至 `WLAST`）再发下一笔；当 `W` 先于 `AW` 到达时亦须保证顺序严格一一对应，不得交叉混拍。
+    formal_hint: |
+      (multi_outstanding_aw) |-> (w_burst_order_matches_aw_order && !interleaved_w_beats)
+    exceptions_and_waivers:
+      - 单写未完成（outstanding=1）或纯单拍写端口
+    trigger_recipe: |
+      并发向不同地址与不同 `AWID` 连续发起 ≥3 笔多拍写突发（交替制造 AW 先到、W 先到与通道反压），
+      逐拍比对写地址顺序与各突发 `WDATA`/`WLAST` 归属。
+    observation_points: |
+      `AW` 发射序列、`W` 连续突发边界（`WLAST`）及从端按序接收到的地址-数据映射。
+    classic_pitfall: |
+      多源写队列各自抢占 W 通道仲裁却未锁定至 `WLAST`，导致两笔并发写数据拍互相交织破坏数据。
+    violation_severity_hint: critical
+    best_layer: formal
+    source_ref: AMBA AXI4 写数据顺序与无交织规则
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；多笔并发写出现 W 交织或与 AW 错序（{actual}）。
+      请确认锁定单突发 W 通道仲裁至 WLAST 并对齐 AW/W 序，或书面豁免 {id}。

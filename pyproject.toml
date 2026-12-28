@@ -1,0 +1,71 @@
+[build-system]
+requires = ["setuptools>=80", "setuptools-scm>=8", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "uca-lemma-soc"
+dynamic = ["version"]
+description = "Clean-room Tier-1 CPU, cache, interconnect, ISA, and SoC constraint lemma packs and skills for UCAgent / ToffeeUT"
+readme = "README.md"
+authors = [
+    {name = "XS-MLVP", email = "unitychip@bosc.ac.cn"},
+]
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE.md"]
+requires-python = ">=3.11"
+keywords = ["ucagent", "toffee", "rtl-verification", "hardware-verification", "riscv", "soc", "lemmas"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Operating System :: OS Independent",
+    "Topic :: Software Development :: Testing",
+]
+
+[project.urls]
+Homepage = "https://github.com/XS-MLVP/uca-lemma-soc"
+Repository = "https://github.com/XS-MLVP/uca-lemma-soc"
+Issues = "https://github.com/XS-MLVP/uca-lemma-soc/issues"
+
+[project.scripts]
+uca-lemma-soc = "uca_lemma_soc.cli:main"
+
+[project.entry-points."ucagent.skill_packages"]
+uca-lemma-soc = "uca_lemma_soc:skill_root"
+
+[project.entry-points."ucagent.lemma_packs"]
+aia = "uca_lemma_soc:get_aia_pack"
+axi4 = "uca_lemma_soc:get_axi4_pack"
+cache = "uca_lemma_soc:get_cache_pack"
+chi = "uca_lemma_soc:get_chi_pack"
+debug = "uca_lemma_soc:get_debug_pack"
+fpu = "uca_lemma_soc:get_fpu_pack"
+io-periph = "uca_lemma_soc:get_io_periph_pack"
+ooo-pipe = "uca_lemma_soc:get_ooo_pipe_pack"
+power-reset = "uca_lemma_soc:get_power_reset_pack"
+ras = "uca_lemma_soc:get_ras_pack"
+riscv-cbo = "uca_lemma_soc:get_riscv_cbo_pack"
+riscv-csr = "uca_lemma_soc:get_riscv_csr_pack"
+riscv-inst = "uca_lemma_soc:get_riscv_inst_pack"
+riscv-iommu = "uca_lemma_soc:get_riscv_iommu_pack"
+riscv-mem = "uca_lemma_soc:get_riscv_mem_pack"
+riscv-mmu = "uca_lemma_soc:get_riscv_mmu_pack"
+riscv-pmp = "uca_lemma_soc:get_riscv_pmp_pack"
+riscv-vec = "uca_lemma_soc:get_riscv_vec_pack"
+tilelink = "uca_lemma_soc:get_tilelink_pack"
+
+[tool.setuptools_scm]
+fallback_version = "0.1.0"
+tag_regex = '^v(?P<version>\d+\.\d+\.\d+)$'
+local_scheme = "no-local-version"
+
+[tool.setuptools]
+include-package-data = false
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+uca_lemma_soc = ["packs/**/*.yaml", "skills/**/*.md"]

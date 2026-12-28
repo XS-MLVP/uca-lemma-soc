@@ -1,0 +1,146 @@
+# RISC-V IOMMU Device Translation & IOTLB Isolation Constraint Lemmas (riscv-iommu@0.1.0)
+# Distilled from public RISC-V IOMMU specifications and general I/O translation verification experience (original wording, no verbatim copy).
+
+lemmas:
+  - id: L-RVIOMMU-TLB-01
+    pack: riscv-iommu
+    version: "0.1.0"
+    title: IOMMU 拒绝响应禁入缓存、多阶段权限复检与非缓存槽位复用隔离
+    applies_when:
+      - 模块为设备侧地址翻译单元（IOMMU）或支持设备/进程上下文的多级 I/O 页表遍历器与 IOTLB
+    statement: |
+      遭权限拒绝或故障的页表走查响应（尤其仍携带未走完中间级页表物理地址时）严禁写入主 IOTLB/地址缓存；
+      IOTLB 命中须对全部生效阶段保留并复检所有适用权限位（含二阶段用户态/读写属性）；非缓存/直通翻译应答
+      在内部工作槽位复用时不得泄漏前任槽位遗留的 PPN、页范围或内存属性且状态码须如实反映成功/故障；
+      上下文表在多级索引与全直通模式下须正确切分设备 ID，非宽边界对齐的二阶段页表读须精确提取目标表项。
+    formal_hint: |
+      (ptw_denied_resp) |-> (!installed_in_iotlb);
+      (nc_bypass_ack && slot_reused) |-> (!leaks_prev_slot_fields && resp_code_authentic)
+    exceptions_and_waivers:
+      - 仅实现单阶段或无缓存直通翻译的极简 IOMMU 配置（仍须校验槽位复用隔离与对齐提取）
+    trigger_recipe: |
+      1. 连续发起一笔可缓存成功翻译与一笔非缓存/bypass 翻译复用同一工作槽，核对返回字段与状态码无串槽；
+      2. 构造二阶段拒访与中间级权限受拒的 S1+S2 请求，确认未写 IOTLB 且未暴露 S1 页表物理地址；
+      3. 命中已缓存两阶段项后翻转二阶段权限验证仍拦截；测试全直通与非 256B 对齐二阶段页表读取。
+    observation_points: |
+      IOTLB 写入使能、返回 PPN/范围/属性/状态码、设备端是否泄漏中间表地址及非对齐表项提取值。
+    classic_pitfall: |
+      仅按应答 valid 写入 IOTLB 漏筛权限拒绝码；非缓存 ACK 未清复用的工作寄存器且硬编码返回 `OK`。
+    violation_severity_hint: critical
+    best_layer: ut
+    source_ref: RISC-V IOMMU 翻译安全与缓存隔离约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；IOMMU 场景 {scenario} 出现拒答入缓存/漏检权限或槽位泄漏（{actual}）。
+      请确认补齐入缓存门控、多阶段复检与工作槽清零，或书面豁免 {id}。
+
+  - id: L-RVIOMMU-CQ-IOFENCE-01
+    pack: riscv-iommu
+    version: "0.1.0"
+    title: IOMMU 命令队列空满竞争、非法命令报错、IOFENCE 排空与动态改配
+    applies_when:
+      - RISC-V IOMMU 实现内存驻留命令队列（CQ）与 `IOFENCE.C`/`IOFENCE.V` 同步命令
+    statement: |
+      CQ 在满/空回绕边界下须准确维护头尾指针；遇到未知操作码、保留位非零或非法范围命令须置位错误状态标志
+      而不挂死消费者；`IOFENCE.C`/`IOFENCE.V` 必须保证此前所有失效与相应 DMA 事务完成/排空后方可返回确认；
+      `cqon`/`busy` 活跃期间严禁静默接受非法 `cqb` 改配造成队列指针脱节。
+    formal_hint: |
+      (illegal_cq_cmd) |-> eventually(cqcsr_err_set && !cq_hung);
+      (iofence_ack) |-> prior_inval_and_ordered_dma_done
+    exceptions_and_waivers:
+      - 无 CQ 同步接口的简化直通翻译单元
+    trigger_recipe: |
+      构造 CQ 满/空回绕、非法操作码命令、并发 DMA+`IOFENCE.C` 排空顺序测试，
+      以及在 `cqcsr.busy=1` 期间尝试写 `cqb`/`cqen` 验证受控拒绝或未破坏活跃状态。
+    observation_points: |
+      `cqh`/`cqt`/`cqcsr` 错误位与完成标志、`IOFENCE` 完成拍点及前序 DMA 结束序。
+    classic_pitfall: |
+      `IOFENCE.C` 未等待在途翻译与内存写排空即提前拉高完成中断；或遇非法命令卡死在解析态。
+    violation_severity_hint: high
+    best_layer: it
+    source_ref: RISC-V IOMMU 命令队列与 IOFENCE 规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；CQ/IOFENCE 场景 {scenario} 挂死/越序或改配异常（{actual}）。
+      请确认补齐非法命令报错、排空门控与活跃保护，或书面豁免 {id}。
+
+  - id: L-RVIOMMU-FQ-PRQ-ISO-01
+    pack: riscv-iommu
+    version: "0.1.0"
+    title: 故障队列溢出自错与页面请求队列禁用/满时静默丢弃隔离
+    applies_when:
+      - RISC-V IOMMU 实现故障队列（FQ）与 PCIe ATS/PRI 页面请求队列（PRQ）
+    statement: |
+      FQ 满时高并发故障须置位溢出位（`fqof`）且不锁死后续 fatal 告警；写入 FQ 记录本身遭遇内存访问错须有界报错而非递归风暴；
+      当 PRQ 禁用（`pqen=0`）、发生内存故障（`pqmf=1`）或溢出（`pqof=1`）时，新页面请求绝不得写入 FQ 而须按规范丢弃/响应，
+      且应答须正确回显或省略 `PASID`。
+    formal_hint: |
+      ((!pqen || pqmf || pqof) && incoming_page_req) |-> (!logged_into_fq)
+    exceptions_and_waivers:
+      - 未实现 ATS/PRI 页面请求队列（仅须校验 FQ 溢出与写错处理）
+    trigger_recipe: |
+      1. 填满 FQ 并发射连续故障验证 `fqof` 与中断；将 FQ 基址设为总线错区验证无递归死锁；
+      2. 在 `pqen=0`/`pqmf=1`/`pqof=1` 三态各发射带/不带 PASID 的页面请求，核对 FQ 零新增记录。
+    observation_points: |
+      `fqcsr`/`pqcsr` 状态位（`fqof`/`pqof`/`pqmf`）、FQ 与 PRQ 内存记录数及 PASID 回显。
+    classic_pitfall: |
+      PRQ 满或禁用时把未接纳页面请求误当成 DMA 翻译故障灌爆 FQ。
+    violation_severity_hint: high
+    best_layer: it
+    source_ref: RISC-V IOMMU 故障队列与 PRQ 隔离规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；FQ/PRQ 场景 {scenario} 出现递归错/误记 FQ 或 PASID 错（{actual}）。
+      请确认补齐队列隔离门控与溢出处理，或书面豁免 {id}。
+
+  - id: L-RVIOMMU-MSI-MRIF-01
+    pack: riscv-iommu
+    version: "0.1.0"
+    title: IOMMU MSI 翻译模式约束（Bare 配 Off）与 MRIF 原子更新
+    applies_when:
+      - RISC-V IOMMU 实现 MSI 页表翻译（FLAT/MRIF 模式，`msiptp` 与 `iohgatp`）
+    statement: |
+      按规范当二阶段 `iohgatp.MODE` 为 `Bare` 时，`msiptp.MODE` 必须设为 `Off`（非法组合须按规范报上下文错）；
+      MSI 目标地址窗口与普通 DRAM 窗口边界不得别名混淆；MRIF 内存驻留中断文件在多设备/多核并发更新时须保证原子性不丢事件。
+    formal_hint: |
+      (iohgatp_mode == Bare && msiptp_mode != Off) |-> context_fault_reported
+    exceptions_and_waivers:
+      - 未实现 MSI 翻译或 MRIF 模式的简化 IOMMU（标 NOT_APPLICABLE）
+    trigger_recipe: |
+      构造 `iohgatp.MODE=Bare` 搭配非 `Off` `msiptp.MODE` 的设备上下文验证拒绝报错；
+      测试 MSI 窗口边界 ±4 字节与多设备并发写同一 MRIF。
+    observation_points: |
+      上下文错误记录原因、目标 MSI 路由归属以及并发更新后 MRIF 位图不丢比特。
+    classic_pitfall: |
+      遗漏校验 `iohgatp=Bare` 时 `msiptp!=Off` 的非法组合；或非原子读改写 MRIF 丢中断。
+    violation_severity_hint: high
+    best_layer: it
+    source_ref: RISC-V IOMMU MSI 与 MRIF 规范（含规范修订约束）
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；MSI/MRIF 场景 {scenario} 非法组合漏报或丢中断（{actual}）。
+      请确认补齐 Bare/Off 约束检查与 MRIF 原子更新，或书面豁免 {id}。
+
+  - id: L-RVIOMMU-IOATC-INVAL-01
+    pack: riscv-iommu
+    version: "0.1.0"
+    title: IOATC 范围/非叶失效完备性与隐式 DDT/PDT 故障及保留位校验
+    applies_when:
+      - IOMMU 缓存 DDT/PDT/页表项（IOATC）并支持范围或层级失效命令
+    statement: |
+      失效非叶 DDT/PDT/页表项时必须连带清除其下全部子孙缓存项；部分重叠的地址范围失效不得遗漏命中条目；
+      隐式走查 DDT/PDT 时若遭遇访问错或二阶段故障须按规范终止上报，且设备/进程上下文中非零保留位须精确报故障。
+    formal_hint: |
+      (inval_non_leaf_entry(n)) |-> (!child_of(n)_cached_in_ioatc);
+      (dc_or_pc_reserved_nonzero) |-> fault_logged
+    exceptions_and_waivers:
+      - 无 IOATC 缓存或不支持范围失效命令的实现（仍须核对保留位与隐式故障）
+    trigger_recipe: |
+      缓存多层 DDT/PDT 与大小页组合后逐一失效非叶节点及部分重叠范围，验证重访触发重走查；
+      向 DC/PC 保留字段写入非零位及在 DDT 页注入二阶段页错校验故障上报。
+    observation_points: |
+      失效后是否重新发起内存走查、FQ 故障码以及是否出现旧翻译幽灵命中。
+    classic_pitfall: |
+      只清叶节点缓存标签而未级联失效父节点下属子项，导致设备持续使用陈旧上下文。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V IOMMU IOATC 失效与上下文校验规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；IOATC/上下文场景 {scenario} 残留幽灵项或漏报保留错（{actual}）。
+      请确认补齐级联失效与上下文保留位检查，或书面豁免 {id}。

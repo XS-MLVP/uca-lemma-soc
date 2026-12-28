@@ -1,0 +1,19 @@
+pack_id: ooo-pipe
+version: "0.1.0"
+tier: 1
+kind: domain
+title: 乱序处理器后端流水线结构约束引理
+description: Opt-in, ISA-agnostic domain constraint lemmas for out-of-order backends covering shared writeback collision, non-renamed busy tables, snapshot queues, compressed/banked ROB accounting, operand caches, and fusion gating.
+license: Apache-2.0
+tags:
+  - ooo
+  - backend
+  - rename
+  - rob
+  - issue
+  - regcache
+  - fusion
+lemmas_file: lemmas.yaml
+auto_match_hints:
+  - '(?:^|[^A-Za-z])(?:rob|rename|dispatch|issuequeue|regcache|scoreboard)(?:[^A-Za-z]|$)'
+  - '(?:^|[^A-Za-z])(?:fus(?:e|ion)|snapshot|busytable|wbcollide|writebackarb)(?:[^A-Za-z]|$)'

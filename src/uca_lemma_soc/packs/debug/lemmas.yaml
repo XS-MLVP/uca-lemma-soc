@@ -1,0 +1,289 @@
+# RISC-V Debug / DM / JTAG / Sdtrig Constraint Lemmas (debug@0.1.0)
+# Distilled from public RISC-V Debug and Sdtrig specifications (original wording, no verbatim copy).
+
+lemmas:
+  - id: L-DBG-HALT-STEP-01
+    pack: debug
+    version: "0.1.0"
+    title: 调试暂停、单步与断点竞争下须有界进出 Halt 且不挂死
+    applies_when:
+      - 处理器支持外部 halt 请求、硬件断点或 single-step 单步调试模式
+    statement: |
+      在正常执行、等待断点命中及外部调试器重连窗口内接收 halt 请求，均须在有界拍内进入调试态并正确恢复；
+      开启单步后每执行一条指令必须精确重新 halt，不得与异常、中断或断点竞争产生不可退出死锁。
+    formal_hint: |
+      (halt_req && !reset) |-> eventually(in_debug_mode);
+      (single_step && one_inst_retired) |-> reenters_debug_mode
+    exceptions_and_waivers:
+      - 不支持外部调试暂停的纯算术/无核控制模块
+    trigger_recipe: |
+      覆盖：空跑下发 halt、等待断点命中期间并发 halt、连续单步跨越分支/陷阱/CSR/访存指令、调试器断开重连后再 halt。
+    observation_points: |
+      进入/退出调试态拍点、单步退休指令计数、PC 连续性以及超时死锁检测。
+    classic_pitfall: |
+      halt 请求与未决断点或异常重定向同拍竞争时丢失 pending halt 标志；或进入陷阱时未重新武装单步触发。
+    violation_severity_hint: critical
+    best_layer: it
+    source_ref: RISC-V Debug Spec Halt/SingleStep 规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；调试场景 {scenario} 无法 halt、单步错位或死锁（{actual}）。
+      请确认修复 halt 竞争锁存与单步重装，或书面豁免 {id}。
+
+  - id: L-DBG-MODE-STATE-01
+    pack: debug
+    version: "0.1.0"
+    title: 调试模式进出状态字段完整保真且清错位不阻断退休退出
+    applies_when:
+      - 处理器实现调试模式进入/退出指令（`DRET`）及严重错误入调试控制位
+    statement: |
+      退出调试模式时更新的控制寄存器有效脉冲必须驱动全部声明伴随子字段（如先前的特权级与虚拟化位），
+      严禁以未定义值覆盖；因严重错误进入调试模式后，软件修改错误入调试使能位不得阻塞调试态内指令退休或阻止 `DRET`；
+      在关键陷阱入口寄存器尚未初始化前连接调试器不得诱发不可恢复死锁。
+    formal_hint: |
+      (dret_valid_pulse) |-> all_accompanying_fields_defined;
+      (in_crit_err_debug && clear_crit_trig_en) |-> dret_still_retires
+    exceptions_and_waivers:
+      - 未实现 critical-error-into-debug 特性的简化调试模块（仍须校验 `DRET` 字段完备）
+    trigger_recipe: |
+      1. 在多种原特权级与虚拟化态下进出调试模式并全位回读控制寄存器；
+      2. 复位后未配陷阱向量时连接调试器；在严重错误入调试后清零触发使能位再执行指令与 `DRET`。
+    observation_points: |
+      `dcsr`/特权级/虚拟化位全字段值、`DRET` 退休状态及调试连接期死锁观测。
+    classic_pitfall: |
+      置起 `dcsr.valid` 脉冲却漏连 `PRV`/`V` 子字段；或把调试期退休门控错误绑在可软件清零的触发控制位上。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V Debug Spec 调试模式状态转换约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；调试进出场景 {scenario} 字段未定义覆写或退出阻塞（{actual}）。
+      请确认驱动全部伴随字段并解耦退休门控，或书面豁免 {id}。
+
+  - id: L-DBG-JTAG-DM-RST-01
+    pack: debug
+    version: "0.1.0"
+    title: JTAG 复位极性、空闲 TDO 静默与调试模块异步队列双侧复位
+    applies_when:
+      - 设计集成 JTAG/TAP 接口、调试模块（DM）、系统非调试复位输出或跨时钟调试 FIFO
+    statement: |
+      测试复位信号极性必须与协议严格一致且默认复位态下 TDO 保持规定静默/非驱动态；
+      非调试系统复位（`ndmreset`）必须完整复位受控核心而不误清调试器会话状态，
+      DM 内部寄存器与跨时钟异步队列两端必须协同复位（禁止单侧复位产生幽灵读/指针错位）；识别 ID 须为非保留合法值。
+    formal_hint: |
+      (trst_asserted) |-> (tap_in_tlr && tdo_silent);
+      (ndmreset_pulse) |-> (core_reset && dm_session_alive)
+    exceptions_and_waivers:
+      - 不含 JTAG DTM 或外部独立接线的简化模块
+    trigger_recipe: |
+      1. 保持测试复位默认电平并采样 TDO，翻转极性校验进入复位态；
+      2. 调试器在线下触发 `ndmreset` 验证核重启且会话存活；在异步队列读写两侧非空闲时触发复位验证指针归零。
+    observation_points: |
+      TDO 波形、核心/DM 复位响应、`idcode`/`vendorid` 字段及异步 FIFO 复位后空/满指针与伪读检测。
+    classic_pitfall: |
+      低有效测试复位当高有效接线或未门控 TDO 输出；异步 FIFO 仅接单侧复位域导致另一侧指针残留。
+    violation_severity_hint: high
+    best_layer: it
+    source_ref: RISC-V Debug Spec JTAG/DM 复位隔离约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；JTAG/DM 场景 {scenario} 复位极性/静默/异步指针异常（{actual}）。
+      请确认核对复位极性、TDO 门控与异步队列双侧复位，或书面豁免 {id}。
+
+  - id: L-DBG-SBUS-RECOVER-01
+    pack: debug
+    version: "0.1.0"
+    title: 调试系统总线访问忙与错误状态可观测、可清除且可恢复
+    applies_when:
+      - 调试模块支持通过系统总线访问（SBA）直接发起内存读写
+    statement: |
+      在并发或未完成内存访问期间触发总线忙或错误（如 `sbbusy`/`sbbusyerror`）时，
+      状态位必须如实粘滞上报并允许软件按规范写清除后恢复正常事务，不得永久锁定 busy 死锁后续调试访问。
+    formal_hint: |
+      (sba_err_flagged && sw_w1c_err) |=> eventually(!sba_stuck_busy && next_sba_ok)
+    exceptions_and_waivers:
+      - 未实现 SBA 的调试模块（标 NOT_APPLICABLE）
+    trigger_recipe: |
+      在前一笔 SBA 读/写尚未完成时并发发起新请求或连续突发访问，校验忙/错误位粘滞置起，写清除后确认下一笔访问成功。
+    observation_points: |
+      `sbbusy`/`sbbusyerror`/`sberror` 状态迁移、总线握手完成及写清除后新事务数据。
+    classic_pitfall: |
+      错误置位后状态机未返回空闲或未对写 1 清零通路解锁，导致后续全部 SBA 永久失效。
+    violation_severity_hint: medium
+    best_layer: ut
+    source_ref: RISC-V Debug Spec SBA 错误恢复约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；SBA 场景 {scenario} 状态未上报或无法清除恢复（{actual}）。
+      请确认修复错误状态机回归与清除逻辑，或书面豁免 {id}。
+
+  - id: L-DBG-TRIG-CHAIN-01
+    pack: debug
+    version: "0.1.0"
+    title: 触发器级联、dmode/type=15 保护、icount/itrigger 与退出重同步
+    applies_when:
+      - 实现 RISC-V `Sdtrig`（`tinfo`/`tdata1`/`tdata2`/`dcsr`、`chain`、`dmode`、`icount`、`itrigger`）
+    statement: |
+      `tinfo` 报告的支持类型集合须与 `tdata1` 实际可写类型（含 Disabled `type=15`；支持 `mcontrol6` 即 `version>=1` 时 `tinfo` 必实现）一致；
+      向 `tdata1` 写 0 须重置为禁用态并恢复 `tdata2`/`tdata3` 可写；级联触发组内仅当前序全部命中时末级方可触发，
+      `dmode` 约束（含 Disabled 槽 `dmode=1` 边界，以及 `dmode` 从 1 降为 0 时自动清 `action=1`）不得被穿透；
+      `icount` 触发当拍禁重复置 `PENDING` 并多减 `COUNT`；同步数据断点不得被 `MIE=0` 屏蔽，`itrigger` 须依目标处理能力判定；
+      相邻 `tdata2` 读取不得泄漏未初始化值；正确区分 `hit0`/`hit1`；退出调试（`STOPTIME=1`）须重同步 `time` 与定时中断比较。
+    formal_hint: |
+      (chain_group && !all_prev_hit) |-> (!last_stage_fires);
+      (sync_watchpoint && !mie) |-> still_triggers
+    exceptions_and_waivers:
+      - 仅支持极简无级联/无 `icount`/`itrigger` 的触发器配置（逐项核对 `tinfo` 声明与实装一致）
+    trigger_recipe: |
+      1. 枚举 `tinfo` 各位逐一写 `tdata1.type`；测 2/3 级联（含 `dmode=0/1` 混排与 `type=15` 槽）；
+      2. 测 `icount=1`、`MIE=0` 同步 watchpoint、`SIE=0` 下 RNMI `itrigger`、连续 `csrr tdata2`、以及 `STOPTIME=1` 退出调试定时中断。
+    observation_points: |
+      `tinfo`/`tdata1`/`tdata2` 读写、级联触发、断点/计数/定时中断触发与 `PENDING` 变化。
+    classic_pitfall: |
+      检查下一槽 `dmode` 时漏算 `type=15` 槽；把全局 `MIE` 接到同步断点；或 `icount` 触发沿同时执行递减。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V Debug / Sdtrig 级联与触发计数规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；触发器场景 {scenario} 发现/级联/计数或重同步错误（{actual}）。
+      请确认修复 `tinfo`/`dmode`/计数与退出重同步逻辑，或书面豁免 {id}。
+
+  - id: L-DBG-DCSR-FLAGS-01
+    pack: debug
+    version: "0.1.0"
+    title: dcsr.stepie/stopcount/stoptime/ebreak* 特权路由与多核语义合规
+    applies_when:
+      - 实现 `dcsr` 调试控制状态寄存器（含单步、停计数、停定时器或分特权级 `ebreak` 入口控制）
+    statement: |
+      `stepie=0` 时单步期间不得被挂起中断或 NMI 抢占跳转；`stopcount=1` 在多核实现中仅冻结本核计数器而全局 `cycle`
+      须按规范继续递增（除非单核声明）；`ebreakm`/`ebreaks`/`ebreaku` 须严格按执行时特权级路由至异常或调试态，
+      且运行态下调试器不得通过未受控修改造成行为紊乱。
+    formal_hint: |
+      (dcsr_step && !dcsr_stepie && int_pending) |-> (!vectors_to_int_during_step);
+      (ebreak_exec && priv_ebreak_bit) |-> enters_debug_mode
+    exceptions_and_waivers:
+      - 硬连线不支持 `stepie=1` 或 `stoptime=1` 的多核实现（须核对读回常量合法）
+    trigger_recipe: |
+      1. 置 `stepie=0` 与 `stepie=1` 并在挂起中断下各执行单步，核对进入调试态时的 `dpc` 与 `cause`；
+      2. 逐特权级翻转 `ebreakm`/`ebreaks`/`ebreaku` 执行 `ebreak` 验证去向；多核停核测 `cycle`/`instret`/`time`。
+    observation_points: |
+      `dcsr.cause`/`dpc`、目标特权与进入模式（异常 vs 调试）、以及多核计数器增量对比。
+    classic_pitfall: |
+      `ebreaks` 误控制了 M 态 `ebreak`；或 `stopcount=1` 错误冻结了多核共享 `cycle` 计数器。
+    violation_severity_hint: high
+    best_layer: it
+    source_ref: RISC-V Debug Spec dcsr 控制位语义
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；dcsr 场景 {scenario} 路由/冻结或单步中断行为错误（{actual}）。
+      请确认对齐各特权级 ebreak 与多核计数语义，或书面豁免 {id}。
+
+  - id: L-DBG-MCONTROL6-SEL-01
+    pack: debug
+    version: "0.1.0"
+    title: mcontrol6 select(地址/数据)、timing 前后与 action 动作精准
+    applies_when:
+      - 实现 `Sdtrig` `mcontrol6`（type 6）地址或数据值匹配触发器
+    statement: |
+      `select=0` 须严格匹配指令/访存有效地址，`select=1` 须匹配数据值（宽度合法不超 `XLEN` 且按访存大小对齐）；
+      `timing` 须准确区分指令/访存执行前触发还是执行后触发（`action=0` 抛断点异常 vs `action=1` 进调试态），
+      严禁在 `dmode=0` 下由软件非法配置 `action=1` 劫持调试模式。
+    formal_hint: |
+      (mcontrol6_dmode == 0) |-> (mcontrol6_action != 1)
+    exceptions_and_waivers:
+      - 不支持 `select=1` 数据值匹配的精简实现（须验证写 `select=1` 按 WARL 合法化）
+    trigger_recipe: |
+      覆盖 `select=0/1`、读写执行标志、各访问宽度、前/后触发、`action=0`（断点）与 `action=1`（调试态），
+      并尝试在非调试模式写 `dmode=0, action=1` 验证被清零/拦截。
+    observation_points: |
+      `tdata1` 回读值、触发时机（目标访存/写回是否已完成）以及进入异常还是调试态。
+    classic_pitfall: |
+      允许非调试模式把 `action` 写为 1 绕过 `dmode`；或 `select=1` 数据触发误用未移位原始总线数据比较。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V Sdtrig mcontrol6 规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；mcontrol6 场景 {scenario} 匹配/时机/动作错误（{actual}）。
+      请确认修复 select 数据对齐、timing 与 action 安全门控，或书面豁免 {id}。
+
+  - id: L-DBG-ETRIG-TMEXT-01
+    pack: debug
+    version: "0.1.0"
+    title: 异常触发器（etrigger）与外部触发器（tmexttrigger）语义分离准确
+    applies_when:
+      - 实现 `Sdtrig` `etrigger`（type 5）、`itrigger`（type 4）或 `tmexttrigger`（type 7）
+    statement: |
+      `etrigger` 必须仅匹配同步异常 cause 位图（RV32/RV64 合法位宽内）而不得与外部触发输入混淆；
+      `itrigger` 仅匹配中断 cause；`tmexttrigger` 仅响应外部交叉触发信号；三者在 `tdata1.type` 与 `tinfo` 中须严格区分，
+      多触发同拍命中时优先级与异常/调试状态更新须原子一致。
+    formal_hint: |
+      (etrigger_armed(c) && sync_exc(c)) |-> trigger_fires;
+      (etrigger_armed(c) && async_int(c)) |-> (!etrigger_fires)
+    exceptions_and_waivers:
+      - 未实现对应触发类型（须确认 `tinfo` 未宣称该类型）
+    trigger_recipe: |
+      分别配置 `etrigger`（同步异常）、`itrigger`（中断）与 `tmexttrigger`（外部脉冲），
+      交叉注入另外两类事件做反例测试，确认互不误触发且原因码位图映射精确。
+    observation_points: |
+      各触发类型命中标志、`dcsr.cause`、`tinfo` 声明位以及同拍多重事件优先级。
+    classic_pitfall: |
+      将 `etrigger` 的 cause 位图错用于中断或外部触发，或 RV64/RV32 高位 cause 映射截断。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V Debug/Sdtrig type 4/5/7 触发器区分规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；触发器 type={ttype} 误响应或漏响应事件 {ev}（{actual}）。
+      请确认分离同步异常/中断/外部触发源映射，或书面豁免 {id}。
+
+  - id: L-DBG-PROGBUF-ABSCMD-01
+    pack: debug
+    version: "0.1.0"
+    title: 抽象命令忙错拦截与程序缓冲异常恢复不破坏 dpc
+    applies_when:
+      - 调试模块实现 `abstractcmd` 抽象命令或 `progbuf` 程序缓冲执行机制
+    statement: |
+      当上一条抽象命令仍在执行（`busy=1`）或 `cmderr` 非零时，新写入的抽象命令必须被忽略并保持/置位对应错误码
+      （如 `cmderr=1` busy），禁覆盖在途命令；程序缓冲内指令发生异常时不得挂死核心或篡改先前保存的 `dpc`，
+      清除错误并执行 `dret` 后被调试程序须从原暂停点正确恢复。
+    formal_hint: |
+      (dm_cmd_busy && new_abstractcmd_wr) |=> (cmderr_busy && !corrupts_inflight_cmd);
+      (progbuf_exc) |=> ($stable(saved_dpc) && dm_recoverable)
+    exceptions_and_waivers:
+      - 不支持 `progbuf` 或仅支持最小寄存器抽象命令的调试模块
+    trigger_recipe: |
+      1. 在抽象命令未完成拍连发第二条抽象命令验证忽略与 `cmderr`；
+      2. 在 `progbuf` 中放入会触发非法指令/访存页错的指令，检查 `cmderr` 置位、清错后仍可继续执行并 `dret` 精确恢复原 `dpc`。
+    observation_points: |
+      `abstractcs.busy`/`cmderr`、`dpc` 前后值、命令数据寄存器及恢复执行首条 PC。
+    classic_pitfall: |
+      `progbuf` 异常直接覆盖了正常程序的 `dpc` 导致退出调试后跳飞；或 `cmderr!=0` 时仍误执行新命令。
+    violation_severity_hint: high
+    best_layer: it
+    source_ref: RISC-V Debug Spec 抽象命令与程序缓冲规范
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；DM 命令/progbuf 场景 {scenario} 出现覆盖/挂死或 dpc 损坏（{actual}）。
+      请确认补齐 busy/cmderr 门控与 dpc 保护，或书面豁免 {id}。
+
+  - id: L-DBG-TCONTROL-CTX-01
+    pack: debug
+    version: "0.1.0"
+    title: tcontrol 防触发器递归且 textra 上下文/字节掩码匹配精准
+    applies_when:
+      - 实现 `Sdtrig` `tcontrol`（`mte`/`mpte`）或 `textra32`/`textra64`/`scontext`/`hcontext` 过滤
+    statement: |
+      陷入进入 M 态时须原子保存 `tcontrol.mte` 至 `mpte` 并清 `mte`（阻止异常处理程序自身重入触发器形成死循环），
+      执行 `MRET` 返回时须恢复 `mte`；启用 `textra*` 上下文过滤时，须严格按 `sbytemask`/选定字段匹配
+      `scontext`/`hcontext`（仅目标上下文命中，不得跨进程/跨虚拟机误触发）。
+    formal_hint: |
+      (trap_to_m_mode) |=> (tcontrol_mpte == $past(tcontrol_mte) && tcontrol_mte == 0);
+      (textra_ctx_mismatch) |-> (!trig_fires)
+    exceptions_and_waivers:
+      - 未实现 `tcontrol` 或上下文过滤 CSR 的精简触发器（核对 CSR 访问与 `tinfo` 一致）
+    trigger_recipe: |
+      1. 在 M 态异常处理程序首条地址配置断点触发器并触发异常，验证 `mte` 自动清零未递归死循环且 `MRET` 后恢复 `mte`；
+      2. 在 `textra64` 配置非全 1 `sbytemask` 与 `scontext`/`hcontext`，交替切换匹配与仅掩码外差异的上下文值。
+    observation_points: |
+      `tcontrol.mte`/`mpte` 在陷入与返回沿的值、是否发生嵌套递归断点及上下文过滤命中结果。
+    classic_pitfall: |
+      嵌套陷入时覆写 `mpte` 破坏恢复链；或 `sbytemask` 字节方向反转导致过滤失效。
+    violation_severity_hint: high
+    best_layer: ut
+    source_ref: RISC-V Sdtrig tcontrol 与 textra 上下文过滤约束
+    bug_report_template: |
+      违背引理 {id} ({pack}@{version})；tcontrol/textra 场景 {scenario} 出现递归或误匹配（{actual}）。
+      请确认修复 mte/mpte 压弹与上下文掩码方向，或书面豁免 {id}。
